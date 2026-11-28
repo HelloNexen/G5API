@@ -60,6 +60,24 @@ function normalizeVetoFirst(value: unknown): string | null {
   return normalized;
 }
 
+/** Reserves a game server for a match. The check and the reservation are a single
+ * UPDATE, so two admins submitting a match on the same server at the same time
+ * cannot both get it.
+ * @returns true if the server was free and is now reserved.
+ */
+async function claimServer(serverId: number | string): Promise<boolean> {
+  const result: any = await db.query(
+    "UPDATE game_server SET in_use = 1 WHERE id = ? AND (in_use IS NULL OR in_use = 0)",
+    [serverId]
+  );
+  return Boolean(result?.affectedRows);
+}
+
+const SERVER_IN_USE = {
+  code: "SERVER_IN_USE",
+  message: "This server has just been taken by another match. Please select a different server."
+};
+
 /** MatchZy veto_choice sent in the match config for a stored veto_first. */
 function vetoChoiceOf(vetoFirst: string | null | undefined): string {
   if (vetoFirst === "team2") return "team2";
@@ -1242,6 +1260,7 @@ router.get("/:match_id/config", async (req, res, next) => {
  *         $ref: '#/components/responses/Error'
  */
 router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
+  let claimedServerId: number | string | null = null;
   try {
     let game: MatchGame;
     let vetoFirst: string;
@@ -1311,10 +1330,11 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
       "SELECT in_use, user_id, public_server FROM game_server WHERE id = ?";
     if (req.body[0].server_id != null) {
       const serverInUse: RowDataPacket[] = await db.query(serverSql, [req.body[0].server_id]);
-      if (serverInUse[0].in_use) {
-        res.status(401).json({
-          message: "Server is already in use, please select a different server."
-        });
+      if (!serverInUse[0]) {
+        res.status(404).json({ message: "Server not found." });
+        return;
+      } else if (serverInUse[0].in_use) {
+        res.status(409).json(SERVER_IN_USE);
         return;
       } else if (
         serverInUse[0].user_id != req.user?.id &&
@@ -1399,6 +1419,15 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
     let cvarSql: string =
       "INSERT match_cvar (match_id, cvar_name, cvar_value) VALUES (?,?,?)";
     insertSet = await db.buildUpdateStatement(insertSet) as MatchData;
+    // Reserve the server right before creating the match: the list the admin
+    // picked it from may be outdated, another admin may have used it since.
+    if (req.body[0].server_id != null && !req.body[0].ignore_server) {
+      if (!(await claimServer(req.body[0].server_id))) {
+        res.status(409).json(SERVER_IN_USE);
+        return;
+      }
+      claimedServerId = req.body[0].server_id;
+    }
     insertMatch = await db.query(sql, [insertSet]);
     if (req.body[0].spectator_auths) {
       sql =
@@ -1462,11 +1491,14 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
           await db.query(sql, [insertMatch.insertId]);
           sql = "DELETE FROM `match` WHERE id = ?";
           await db.query(sql, [insertMatch.insertId]);
+          claimedServerId = null;
           await releaseManagedServer(req.body[0].server_id);
           throw "Please check server logs, as something was not set properly. You may cancel the match and server status is not updated.";
         }
       }
     }
+    // The match now holds the server; it is released when the match ends or is cancelled.
+    claimedServerId = null;
     if (req.body[0].season_id) invalidateSeasonBoard(+req.body[0].season_id);
     // Not awaited: Discord must not slow down match creation.
     announceMatch(insertMatch.insertId);
@@ -1478,6 +1510,10 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
     });
   } catch (err) {
     console.error(err);
+    // Something failed after the server was reserved: give it back.
+    if (claimedServerId != null) {
+      await db.query("UPDATE game_server SET in_use = 0 WHERE id = ?", [claimedServerId]).catch(() => undefined);
+    }
     res.status(500).json({ message: (err as Error).toString() });
   }
 });
@@ -1520,6 +1556,23 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
  *         $ref: '#/components/responses/Error'
  */
 router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
+  // New server reserved for this match, released again if the move does not happen.
+  let claimedNewServerId: number | string | null = null;
+  // Server the match was on before the move, to put it back there if the move fails.
+  let previousServer: { matchId: number; serverId: number | null; released: boolean } | null = null;
+  const releaseClaimedServer = async () => {
+    if (claimedNewServerId == null) return;
+    await db.query("UPDATE game_server SET in_use = 0 WHERE id = ?", [claimedNewServerId]).catch(() => undefined);
+    claimedNewServerId = null;
+    if (previousServer) {
+      // The match was not moved: it stays on (and keeps) its previous server.
+      await db.query("UPDATE `match` SET server_id = ? WHERE id = ?", [previousServer.serverId, previousServer.matchId]).catch(() => undefined);
+      if (previousServer.released && previousServer.serverId != null) {
+        await db.query("UPDATE game_server SET in_use = 1 WHERE id = ?", [previousServer.serverId]).catch(() => undefined);
+      }
+      previousServer = null;
+    }
+  };
   try {
     let game: MatchGame | undefined = undefined;
     let vetoFirst: string | null = null;
@@ -1563,11 +1616,18 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
           return;
         }
         if (req.body[0].server_id != matchRow[0].server_id) diffServer = true;
-        if (returnedServer[0].in_use) {
-          res.status(401).json({
-          message: "Server is already in use, please select a different server."
-        });
-        return;
+        if (diffServer && !req.body[0].ignore_server) {
+          // Reserve the new server now (single UPDATE), before the match is moved to it: another admin may have taken it
+          // since the list was loaded.
+          if (!(await claimServer(req.body[0].server_id))) {
+            res.status(409).json(SERVER_IN_USE);
+            return;
+          }
+          claimedNewServerId = req.body[0].server_id;
+          previousServer = { matchId: matchRow[0].id, serverId: matchRow[0].server_id, released: false };
+        } else if (diffServer && returnedServer[0].in_use) {
+          res.status(409).json(SERVER_IN_USE);
+          return;
         }
       }
 
@@ -1628,6 +1688,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       // Remove any values that may not be updated.
       updateStmt = await db.buildUpdateStatement(updateStmt) as MatchData;
       if (!Object.keys(updateStmt)) {
+        await releaseClaimedServer();
         res.status(412).json({ message: "No update data has been provided." });
         return;
       }
@@ -1682,6 +1743,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
             if (serverConn != null && await serverConn.endGet5Match()) {
               sql = "UPDATE game_server SET in_use=0 WHERE id=?";
               await db.query(sql, [matchRow[0].server_id]);
+              if (previousServer) previousServer.released = true;
             }
             const newServeInfo = await db.query(ourServerSql, [
               req.body[0].server_id
@@ -1702,12 +1764,18 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
             ) {
               sql = "UPDATE game_server SET in_use=1 WHERE id=?";
               await db.query(sql, [req.body[0].server_id]);
+              claimedNewServerId = null;
+              previousServer = null;
               message =
                 "Match updated successfully! Please move over the last backup from the old server to the new one!";
+            } else {
+              message = "The match could not be loaded on the new server, it stays on its current server.";
             }
           }
         }
       }
+      // The new server was not taken over (match ended, or not loaded on it): free it again.
+      await releaseClaimedServer();
       if (req.body[0].match_cvars != null) {
         let newCvars: Array<Object> = req.body[0].match_cvars;
         sql =
@@ -1723,6 +1791,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       return;
     }
   } catch (err) {
+    await releaseClaimedServer();
     res.status(500).json({ message: (err as Error).toString() });
     console.error(err);
   }
