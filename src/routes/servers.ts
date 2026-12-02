@@ -15,6 +15,14 @@ import GameServer from "../utility/serverrcon.js";
 import Utils from "../utility/utils.js";
 import { RowDataPacket } from "mysql2";
 import { GameServerObject } from "../types/servers/GameServerObject.js";
+import {
+  DEFAULT_SHUTDOWN_DELAY_SECONDS,
+  PterodactylError,
+  cancelScheduledShutdown,
+  describeServer,
+  normalizePanelUrl,
+  normalizeServerIdentifier
+} from "../services/pterodactyl.js";
 
 /**
  * @swagger
@@ -96,13 +104,13 @@ router.get("/", Utils.ensureAuthenticated, async (req, res, next) => {
     let sql: string;
     if (req.user && Utils.superAdminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port FROM game_server gs, user usr WHERE usr.id = gs.user_id";
+        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE usr.id = gs.user_id";
     } else if (req.user && Utils.adminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.in_use, gs.display_name, gs.ip_string, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port  FROM game_server gs, user usr WHERE usr.id = gs.user_id";
+        "SELECT gs.id, gs.in_use, gs.display_name, gs.ip_string, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port , (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE usr.id = gs.user_id";
     } else {
       sql =
-        "SELECT gs.id, gs.in_use, gs.display_name, usr.name, gs.public_server, gs.flag FROM game_server gs, user usr WHERE gs.public_server=1 AND usr.id = gs.user_id";
+        "SELECT gs.id, gs.in_use, gs.display_name, usr.name, gs.public_server, gs.flag, (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE gs.public_server=1 AND usr.id = gs.user_id";
     }
     let servers: RowDataPacket[] = await db.query(sql);
     if (req.user && Utils.superAdminCheck(req.user)) {
@@ -189,16 +197,16 @@ router.get("/available", Utils.ensureAuthenticated, async (req, res, next) => {
     let servers: RowDataPacket[];
     if (req.user && Utils.superAdminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.in_use=0";
+        "SELECT gs.id, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.in_use=0";
     } else if (req.user && Utils.adminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.display_name, gs.ip_string, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.in_use=0";
+        "SELECT gs.id, gs.display_name, gs.ip_string, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.in_use=0";
     } else if (req.user) {
       sql =
-        "SELECT gs.id, gs.display_name, gs.ip_string, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port FROM game_server gs, user usr WHERE usr.id = gs.user_id AND (gs.public_server=1 OR gs.user_id = ?) AND gs.in_use=0";
+        "SELECT gs.id, gs.display_name, gs.ip_string, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE usr.id = gs.user_id AND (gs.public_server=1 OR gs.user_id = ?) AND gs.in_use=0";
     } else {
       sql =
-        "SELECT gs.id, gs.display_name, usr.name, usr.id as user_id, gs.flag FROM game_server gs, user usr WHERE gs.public_server=1 AND usr.id = gs.user_id AND gs.in_use=0";
+        "SELECT gs.id, gs.display_name, usr.name, usr.id as user_id, gs.flag, (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE gs.public_server=1 AND usr.id = gs.user_id AND gs.in_use=0";
     }
     if (req.user) servers = await db.query(sql, [req.user.id]);
     else servers = await db.query(sql);
@@ -245,7 +253,7 @@ router.get("/myservers", Utils.ensureAuthenticated, async (req, res, next) => {
   try {
     // Check if admin, if they are use this query.
     let sql: string =
-      "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port FROM game_server gs, user usr WHERE usr.id = gs.user_id AND usr.id=?";
+      "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE usr.id = gs.user_id AND usr.id=?";
     let servers: RowDataPacket[] = await db.query(sql, [req.user?.id]);
     for (let serverRow of servers) {
       serverRow.rcon_password = Utils.decrypt(serverRow.rcon_password);
@@ -300,11 +308,11 @@ router.get("/:server_id", Utils.ensureAuthenticated, async (req, res, next) => {
     let server: RowDataPacket[];
     if (req.user && Utils.superAdminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, gs.flag, gs.gotv_port FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.id = ?";
+        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, gs.flag, gs.gotv_port, (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.id = ?";
       server = await db.query(sql, [serverID]);
     } else {
       sql =
-        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, gs.flag, gs.gotv_port FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.id = ? AND usr.id = ?";
+        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, gs.flag, gs.gotv_port, (gs.pterodactyl_server_id IS NOT NULL AND gs.pterodactyl_api_key IS NOT NULL) AS pterodactyl FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.id = ? AND usr.id = ?";
       server = await db.query(sql, [serverID, req.user?.id]);
     }
     if (server.length < 1) {
@@ -475,6 +483,8 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
       res.json({
         message:
           "Game Server did not respond in time. However, we have still inserted the server successfully.",
+        //@ts-ignore
+        id: insertServer.insertId,
       });
     } else {
       res.json({
@@ -681,6 +691,150 @@ router.delete("/", Utils.ensureAuthenticated, async (req, res, next) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
+/** Loads a server for its owner or a super admin, or answers with an error and returns null. */
+async function getOwnedServer(req: any, res: any): Promise<RowDataPacket | null> {
+  const serverID = parseInt(req.params.server_id, 10);
+  if (Number.isNaN(serverID) || serverID < 1) {
+    res.status(400).json({ message: "Invalid server ID." });
+    return null;
+  }
+  const rows: RowDataPacket[] = await db.query(
+    "SELECT id, user_id, pterodactyl_panel_url, pterodactyl_server_id, pterodactyl_api_key, pterodactyl_shutdown_delay FROM game_server WHERE id = ?",
+    [serverID]
+  );
+  if (!rows.length) {
+    res.status(404).json({ message: "Server does not exist." });
+    return null;
+  }
+  if (rows[0].user_id != req.user!.id && !Utils.superAdminCheck(req.user)) {
+    res.status(403).json({ message: "User is not authorized to perform action." });
+    return null;
+  }
+  return rows[0];
+}
+
+function sendPterodactylError(res: any, err: unknown): void {
+  if (err instanceof PterodactylError) {
+    res.status(err.status >= 400 && err.status < 600 ? err.status : 502).json({ message: err.message });
+  } else {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
+  }
+}
+
+/**
+ * Builds Pterodactyl settings from a request body, keeping the stored API key when none is given.
+ * Returns null when the body disables Pterodactyl management.
+ */
+function readPterodactylBody(body: any, stored: RowDataPacket): { panelUrl: string; serverId: string; apiKey: string; shutdownDelaySeconds: number } | null {
+  if (body?.enabled === false) return null;
+  const panelUrl: string = normalizePanelUrl(body?.panel_url);
+  const serverId: string = normalizeServerIdentifier(body?.server_id);
+  const newKey: string = String(body?.api_key ?? "").trim();
+  const apiKey: string | null | undefined = newKey || (stored.pterodactyl_api_key ? Utils.decrypt(stored.pterodactyl_api_key) : null);
+  if (!apiKey) throw new PterodactylError(400, "The Pterodactyl client API key is required.");
+  let shutdownDelaySeconds: number = DEFAULT_SHUTDOWN_DELAY_SECONDS;
+  if (body?.shutdown_delay != null && body.shutdown_delay !== "") {
+    shutdownDelaySeconds = Number(body.shutdown_delay);
+    if (!Number.isInteger(shutdownDelaySeconds) || shutdownDelaySeconds < 0 || shutdownDelaySeconds > 3600) {
+      throw new PterodactylError(400, "The shutdown delay must be a number of seconds between 0 and 3600.");
+    }
+  }
+  return { panelUrl, serverId, apiKey, shutdownDelaySeconds };
+}
+
+/**
+ * @swagger
+ *
+ * /servers/:server_id/pterodactyl:
+ *   get:
+ *     description: Pterodactyl settings of a game server (the API key is never returned). Owner or super admin.
+ *     tags:
+ *       - servers
+ *     responses:
+ *       200:
+ *         description: "{ enabled, panel_url, server_id, api_key_set, shutdown_delay }"
+ */
+router.get("/:server_id/pterodactyl", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    const server = await getOwnedServer(req, res);
+    if (!server) return;
+    res.json({
+      enabled: !!(server.pterodactyl_panel_url && server.pterodactyl_server_id && server.pterodactyl_api_key),
+      panel_url: server.pterodactyl_panel_url ?? "",
+      server_id: server.pterodactyl_server_id ?? "",
+      api_key_set: !!server.pterodactyl_api_key,
+      shutdown_delay: server.pterodactyl_shutdown_delay ?? DEFAULT_SHUTDOWN_DELAY_SECONDS,
+      default_shutdown_delay: DEFAULT_SHUTDOWN_DELAY_SECONDS
+    });
+  } catch (err) {
+    sendPterodactylError(res, err);
+  }
+});
+
+/**
+ * @swagger
+ *
+ * /servers/:server_id/pterodactyl:
+ *   put:
+ *     description: >
+ *       Sets the Pterodactyl settings of a game server: panel_url, server_id (short identifier),
+ *       api_key (client API key, ptlc_..., kept when empty) and shutdown_delay (seconds, after the
+ *       end of a match). The settings are checked against the panel before being saved.
+ *       { enabled: false } removes them. Owner or super admin.
+ *     tags:
+ *       - servers
+ */
+router.put("/:server_id/pterodactyl", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    const server = await getOwnedServer(req, res);
+    if (!server) return;
+    const body = Array.isArray(req.body) ? req.body[0] : req.body;
+    const settings = readPterodactylBody(body, server);
+    if (!settings) {
+      await db.query(
+        "UPDATE game_server SET pterodactyl_panel_url = NULL, pterodactyl_server_id = NULL, pterodactyl_api_key = NULL, pterodactyl_shutdown_delay = NULL WHERE id = ?",
+        [server.id]
+      );
+      cancelScheduledShutdown(server.id);
+      res.json({ message: "The server is no longer managed by Pterodactyl." });
+      return;
+    }
+    const info = await describeServer(settings);
+    await db.query(
+      "UPDATE game_server SET pterodactyl_panel_url = ?, pterodactyl_server_id = ?, pterodactyl_api_key = ?, pterodactyl_shutdown_delay = ? WHERE id = ?",
+      [settings.panelUrl, settings.serverId, Utils.encrypt(settings.apiKey), settings.shutdownDelaySeconds, server.id]
+    );
+    res.json({ message: `Pterodactyl settings saved (${info.name}, ${info.state}).`, name: info.name, state: info.state });
+  } catch (err) {
+    sendPterodactylError(res, err);
+  }
+});
+
+/**
+ * @swagger
+ *
+ * /servers/:server_id/pterodactyl/test:
+ *   post:
+ *     description: >
+ *       Checks Pterodactyl settings against the panel without saving them (same body as PUT; the
+ *       stored API key is used when none is given). Returns the server name and power state.
+ *     tags:
+ *       - servers
+ */
+router.post("/:server_id/pterodactyl/test", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    const server = await getOwnedServer(req, res);
+    if (!server) return;
+    const body = Array.isArray(req.body) ? req.body[0] : req.body;
+    const settings = readPterodactylBody({ ...body, enabled: true }, server)!;
+    const info = await describeServer(settings);
+    res.json({ message: `Connected: ${info.name} (${info.state}).`, name: info.name, state: info.state });
+  } catch (err) {
+    sendPterodactylError(res, err);
   }
 });
 
