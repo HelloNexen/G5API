@@ -12,6 +12,7 @@ import { Response } from "express";
 import Utils from "../utility/utils.js";
 import update_tournament_match, { report_tournament_maps } from "../services/tournament.js";
 import { finishMatch, matchWentLive, updateLiveMatch } from "../services/discord.js";
+import { resetPauseState } from "./matchpause.js";
 
 class SeriesFlowService {
   static async OnSeriesResult(event: Get5_OnSeriesResult, res: Response) {
@@ -163,6 +164,8 @@ class SeriesFlowService {
       updateStmt = await db.buildUpdateStatement(updateStmt);
       sqlString = "UPDATE `match` SET ? WHERE ID = ?";
       await db.query(sqlString, [updateStmt, event.matchid]);
+      // The next map starts without a pause and with fresh tactical timeouts.
+      await resetPauseState(event.matchid);
 
       if (matchInfo[0].is_pug != null && matchInfo[0].is_pug == 1) {
         await Utils.updatePugStats(

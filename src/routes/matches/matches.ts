@@ -41,6 +41,7 @@ import {
   refreshMatchAnnouncement
 } from "../../services/discord.js";
 import { report_tournament_maps } from "../../services/tournament.js";
+import { getPauseState, getPauseStates } from "../../services/matchpause.js";
 import {
   cancelScheduledShutdown,
   getPterodactylConfig,
@@ -551,6 +552,36 @@ router.get("/mymatches", Utils.ensureAuthenticated, async (req, res, next) => {
 /**
  * @swagger
  *
+ * /matches/live/pauses:
+ *   get:
+ *     description: >
+ *       Pause state of the live matches (not finished, not cancelled): whether they are paused
+ *       (tactical / technical / admin / backup), by which team and since when, and the tactical
+ *       timeouts each team has used on the current map. Matches never paused and without
+ *       reported timeouts are left out.
+ *     produces:
+ *       - application/json
+ *     tags:
+ *       - matches
+ *     responses:
+ *       200:
+ *         description: "{ pauses: [{ match_id, paused, type, team, team_name, since, tactical: { team1: { used, max }, team2: { used, max }, overtime } }] }"
+ *       500:
+ *         $ref: '#/components/responses/Error'
+ */
+router.get("/live/pauses", async (req, res) => {
+  try {
+    const states = await getPauseStates();
+    res.json({ pauses: Array.from(states.values()) });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
+/**
+ * @swagger
+ *
  * /matches/:match_id:
  *   get:
  *     description: Returns a provided matches info.
@@ -606,6 +637,7 @@ router.get("/:match_id", async (req, res, next) => {
       return;
     }
     const match: any = JSON.parse(JSON.stringify(matches[0]));
+    match.pause = await getPauseState(matchID);
     res.json({ match });
   } catch (err) {
     console.error(err);
@@ -676,12 +708,14 @@ router.get("/:match_id/stream", async (req, res, next) => {
     });
     res.flushHeaders();
     matches = matches.map((v) => Object.assign({}, v));
-    let matchString: string = `event: matches\ndata:${JSON.stringify(matches[0])}\n\n`;
+    // With the pause state of the match (paused, tactical timeouts), shown on the match page.
+    const withPause = async (row: any) => (row ? { ...row, pause: await getPauseState(matchID) } : row);
+    let matchString: string = `event: matches\ndata:${JSON.stringify(await withPause(matches[0]))}\n\n`;
     // Need to name the function in order to remove it!
     const matchStreamStatus: (() => Promise<void>) = async () => {
       matches = await db.query(sql, [matchID]);
       matches = matches.map((v) => Object.assign({}, v));
-      matchString = `event: matches\ndata: ${JSON.stringify(matches[0])}\n\n`;
+      matchString = `event: matches\ndata: ${JSON.stringify(await withPause(matches[0]))}\n\n`;
       res.write(matchString);
     };
 

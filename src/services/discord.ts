@@ -3,8 +3,9 @@
  *
  * - launch: a match is posted when it is created, edited when its server
  *   changes, and deleted as soon as it is launched (veto, map loaded, score).
- * - live: a match is posted when it is launched, edited on every veto step
- *   and score update, and deleted when it ends, is cancelled, forfeited or deleted.
+ * - live: a match is posted when it is launched, edited on every veto step,
+ *   score update and pause (tactical / technical, with the tactical timeouts
+ *   used), and deleted when it ends, is cancelled, forfeited or deleted.
  * - results: the final score of a finished match is posted once.
  *
  * Every exported function swallows its errors: Discord must never break the
@@ -18,13 +19,22 @@ import config from "config";
 import { RowDataPacket } from "mysql2";
 
 import { db } from "./db.js";
+import { getPauseState, PauseState } from "./matchpause.js";
 import Utils from "../utility/utils.js";
 
 const WEBHOOK_PATTERN =
   /^https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api(?:\/v\d+)?\/webhooks\/(\d+)\/([\w-]+)\/?$/i;
 /** Name displayed as the author of every message, overriding the webhook's own name. */
 const BOT_NAME = "eBot";
-const COLORS = { launch: 0x2196f3, live: 0xe53935, results: 0x43a047, draw: 0x9e9e9e };
+const COLORS = {
+  launch: 0x2196f3,
+  live: 0xe53935,
+  results: 0x43a047,
+  draw: 0x9e9e9e,
+  tactical: 0xfb8c00,
+  technical: 0x8e24aa,
+  paused: 0x757575
+};
 
 export type DiscordChannel = "launch" | "live" | "results";
 
@@ -272,11 +282,48 @@ function buildLaunchMessage(match: MatchRow): object {
   });
 }
 
-function buildLiveMessage(match: MatchRow, maps: RowDataPacket[], vetoes: RowDataPacket[] = []): object {
+/** Banner of a paused match, e.g. "⏸️ Tactical timeout — Team A", or undefined when it is not paused. */
+function pauseBanner(match: MatchRow, pause: PauseState | null): { author: string; line: string; color: number } | undefined {
+  if (!pause?.paused) return undefined;
   const { team1, team2 } = teamNames(match);
+  const team: string = pause.team === "team1" ? team1 : pause.team === "team2" ? team2 : "";
+  const by: string = team ? ` — ${team}` : "";
+  switch (pause.type) {
+    case "tactical":
+      return { author: "⏸️ TACTICAL TIMEOUT", line: `⏸️ **Tactical timeout**${by}`, color: COLORS.tactical };
+    case "technical":
+      return { author: "🛠️ TECHNICAL PAUSE", line: `🛠️ **Technical pause**${by}`, color: COLORS.technical };
+    case "backup":
+      return { author: "⏸️ PAUSED", line: "⏸️ **Paused** — round restored", color: COLORS.paused };
+    default:
+      return { author: "⏸️ PAUSED", line: `⏸️ **Paused by an admin**`, color: COLORS.paused };
+  }
+}
+
+/** e.g. "Tactical timeouts: Team A **1/3** · Team B **0/3**". */
+function tacticalLine(match: MatchRow, pause: PauseState | null): string | undefined {
+  const tactical = pause?.tactical;
+  if (!tactical || (tactical.team1.max <= 0 && tactical.team2.max <= 0)) return undefined;
+  const { team1, team2 } = teamNames(match);
+  const overtime: string = tactical.overtime ? " (overtime)" : "";
+  return (
+    `Tactical timeouts${overtime}: ${team1} **${tactical.team1.used}/${tactical.team1.max}**` +
+    ` · ${team2} **${tactical.team2.used}/${tactical.team2.max}**`
+  );
+}
+
+function buildLiveMessage(
+  match: MatchRow,
+  maps: RowDataPacket[],
+  vetoes: RowDataPacket[] = [],
+  pause: PauseState | null = null
+): object {
+  const { team1, team2 } = teamNames(match);
+  const banner = pauseBanner(match, pause);
   const lines: string[] = [];
   const title: string | undefined = displayTitle(match.title);
   if (title) lines.push(title);
+  if (banner) lines.push(banner.line);
   if ((match.max_maps ?? 1) > 1) {
     lines.push(`Series: **${match.team1_score ?? 0} - ${match.team2_score ?? 0}** (BO${match.max_maps})`);
   }
@@ -296,13 +343,15 @@ function buildLiveMessage(match: MatchRow, maps: RowDataPacket[], vetoes: RowDat
         .join("\n")
     );
   } else lines.push("Warmup / veto in progress");
+  const tactical: string | undefined = maplist ? tacticalLine(match, pause) : undefined;
+  if (tactical) lines.push(tactical);
   const fields: object[] = [];
   if (match.ip_string) {
     fields.push({ name: "Server", value: `\`\`\`connect ${match.ip_string}:${match.port}\`\`\``, inline: false });
   }
   return wrap({
-    ...baseEmbed(match, COLORS.live),
-    author: { name: "🔴 LIVE" },
+    ...baseEmbed(match, banner?.color ?? COLORS.live),
+    author: { name: banner?.author ?? "🔴 LIVE" },
     title: `${team1} vs ${team2}`,
     description: lines.join("\n"),
     fields
@@ -411,7 +460,12 @@ export function updateLiveMatch(matchId: number | string): Promise<void> {
     await removeLaunchMessage(match);
     const webhookUrl = await getSeasonWebhook(match.season_id, "live");
     if (!webhookUrl) return;
-    const message = buildLiveMessage(match, await loadMaps(matchId), await loadVetoes(matchId));
+    const message = buildLiveMessage(
+      match,
+      await loadMaps(matchId),
+      await loadVetoes(matchId),
+      await getPauseState(matchId)
+    );
     if (match.discord_live_message_id) {
       try {
         await callWebhook(webhookUrl, "PATCH", `/messages/${match.discord_live_message_id}`, message);
