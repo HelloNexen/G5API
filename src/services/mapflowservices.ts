@@ -26,6 +26,8 @@ import { Get5_OnRoundEnd } from "../types/map_flow/Get5_OnRoundEnd.js";
 import { Get5_OnRoundStart } from "../types/map_flow/Get5_OnRoundStart.js";
 import update_tournament_match from "./tournament.js";
 import { matchWentLive, updateLiveMatch } from "./discord.js";
+import { clearPause, recordPauseEvent, recordTacticalTimeouts } from "./matchpause.js";
+import { Get5_OnTacticalTimeouts } from "../types/map_flow/Get5_OnTacticalTimeouts.js";
 
 /**
  * @class
@@ -77,7 +79,10 @@ class MapFlowService {
           "UPDATE map_stats SET ? WHERE match_id = ? AND map_number = ?";
         insUpdStatement = await db.buildUpdateStatement(insUpdStatement);
         await db.query(sqlString, [insUpdStatement, event.matchid, event.map_number]);
+        await clearPause(event.matchid);
         updateLiveMatch(event.matchid);
+        GlobalEmitter.emit("matchUpdate");
+        return res.status(200).send({ message: "Success" });
       } else {
         insUpdStatement = {
           match_id: event.matchid,
@@ -89,8 +94,10 @@ class MapFlowService {
         };
         sqlString = "INSERT INTO map_stats SET ?";
         await db.query(sqlString, insUpdStatement);
+        await clearPause(event.matchid);
         updateLiveMatch(event.matchid);
         GlobalEmitter.emit("mapStatUpdate");
+        GlobalEmitter.emit("matchUpdate");
         return res.status(200).send({ message: "Success" });
       }
     } catch (error: unknown) {
@@ -377,44 +384,37 @@ class MapFlowService {
     event: Get5_OnMatchPausedUnpaused,
     res: Response
   ) {
-    let sqlString: string;
-    let matchInfo: RowDataPacket[];
-    let pauseInfo: RowDataPacket[];
-    let insUpdStatement: object;
-    let teamPaused: string;
-
-    sqlString = "SELECT team1_string, team2_string FROM `match` WHERE id = ?";
-    matchInfo = await db.query(sqlString, [event.matchid]);
-
-    sqlString = "SELECT * FROM match_pause WHERE match_id = ?";
-    pauseInfo = await db.query(sqlString, [event.matchid]);
-
-    if (event.team == "team1") teamPaused = matchInfo[0].team1_string;
-    else if (event.team == "team2") teamPaused = matchInfo[0].team1_string;
-    else teamPaused = "Admin";
-
-    if (pauseInfo.length) {
-      sqlString = "UPDATE match_pause SET ? WHERE match_id = ?";
-      insUpdStatement = {
-        pause_type: event.pause_type,
-        team_paused: teamPaused,
-        paused: event.event == "game_paused" ? true : false
-      };
-      insUpdStatement = await db.buildUpdateStatement(insUpdStatement);
-      await db.query(sqlString, [insUpdStatement, event.matchid]);
-    } else {
-      sqlString = "INSERT INTO match_pause SET ?";
-      insUpdStatement = {
-        match_id: event.matchid,
-        pause_type: event.pause_type,
-        team_paused: teamPaused,
-        paused: event.event == "game_paused" ? true : false
-      };
-      insUpdStatement = await db.buildUpdateStatement(insUpdStatement);
-      await db.query(sqlString, insUpdStatement);
+    try {
+      await recordPauseEvent(event);
+      GlobalEmitter.emit("matchUpdate");
+      updateLiveMatch(event.matchid);
+      return res.status(200).send({ message: "Success" });
+    } catch (error: unknown) {
+      console.error(error);
+      return res.status(500).send({ message: (error as Error)?.message ?? String(error) });
     }
-    GlobalEmitter.emit("matchUpdate");
-    return res.status(200).send({ message: "Success" });
+  }
+
+  /**
+   * Records the tactical timeouts used by each team (MatchZy, not in Get5) and emits matchUpdate.
+   * @param {Get5_OnTacticalTimeouts} event The tactical_timeouts event provided from the game server.
+   * @param {Response} res The express response object to send status responses to the game server.
+   */
+  static async OnTacticalTimeouts(
+    event: Get5_OnTacticalTimeouts,
+    res: Response
+  ) {
+    try {
+      if (!(await recordTacticalTimeouts(event.matchid, event.tactical_timeouts))) {
+        return res.status(400).send({ message: "Invalid tactical_timeouts." });
+      }
+      GlobalEmitter.emit("matchUpdate");
+      updateLiveMatch(event.matchid);
+      return res.status(200).send({ message: "Success" });
+    } catch (error: unknown) {
+      console.error(error);
+      return res.status(500).send({ message: (error as Error)?.message ?? String(error) });
+    }
   }
 }
 
