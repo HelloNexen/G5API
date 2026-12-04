@@ -11,6 +11,7 @@ import { db } from "./db.js";
 import { Toornament, importToornamentTeams } from "./toornament.js";
 import {
   ToornamentGame,
+  ToornamentGroup,
   ToornamentMatch,
   ToornamentMatchSettings,
   ToornamentRound,
@@ -88,7 +89,9 @@ async function getToornamentSeason(seasonId: number): Promise<ToornamentSeason> 
   return rows[0] as ToornamentSeason;
 }
 
-/** Number of games of a match, from the round format or else the stage format. */
+/** Number of games of a match: from the first level with a format set, from the
+ * most specific one (the match itself, then its round, group and stage). A
+ * format of a single game is a BO1. */
 function bestOf(...settings: (ToornamentMatchSettings | null | undefined)[]): number {
   for (const setting of settings) {
     const format = setting?.format;
@@ -121,13 +124,15 @@ export async function getSeasonBoard(seasonId: number): Promise<SeasonBoard> {
 
   const season: ToornamentSeason = await getToornamentSeason(seasonId);
   const toornament: Toornament = await Toornament.forUser(season.user_id);
-  const [matches, stages, rounds] = await Promise.all([
+  const [matches, stages, rounds, groups] = await Promise.all([
     toornament.listMatches(season.toornament_id),
     toornament.listStages(season.toornament_id),
-    toornament.listRounds(season.toornament_id)
+    toornament.listRounds(season.toornament_id),
+    toornament.listGroups(season.toornament_id)
   ]);
   const stageById: Map<string, ToornamentStage> = new Map(stages.map((s) => [s.id, s]));
   const roundById: Map<string, ToornamentRound> = new Map(rounds.map((r) => [r.id, r]));
+  const groupById: Map<string, ToornamentGroup> = new Map(groups.map((g) => [g.id, g]));
   const teamByParticipant: Map<string, number> = await getTeamsByParticipant(season.user_id);
 
   const g5Rows: RowDataPacket[] = await db.query(
@@ -143,6 +148,7 @@ export async function getSeasonBoard(seasonId: number): Promise<SeasonBoard> {
   for (const match of matches) {
     const stage = match.stage_id ? stageById.get(match.stage_id) : undefined;
     const round = match.round_id ? roundById.get(match.round_id) : undefined;
+    const group = match.group_id ? groupById.get(match.group_id) : undefined;
     const g5 = g5ByToornament.get(match.id);
     const opponents: BoardOpponent[] = (match.opponents ?? []).map((opp) => {
       const participantId: string | null = opp.participant?.id ? String(opp.participant.id) : null;
@@ -163,7 +169,7 @@ export async function getSeasonBoard(seasonId: number): Promise<SeasonBoard> {
       stage: stage?.name ?? null,
       stage_number: stage?.number ?? null,
       round: round?.name ?? null,
-      max_maps: bestOf(round?.match_settings, stage?.match_settings),
+      max_maps: bestOf(match.settings, round?.match_settings, group?.match_settings, stage?.match_settings),
       scheduled_datetime: match.scheduled_datetime ?? null,
       played_at: match.played_at ?? null,
       opponents,
@@ -249,13 +255,15 @@ export async function prepareSeasonMatch(
   const team2Id = teamByParticipant.get(String(opponents[1].participant!.id));
   if (!team1Id || !team2Id) throw new SeasonBoardError(500, "Could not resolve the teams.");
 
-  const [stages, rounds] = await Promise.all([
+  const [stages, rounds, groups] = await Promise.all([
     toornament.listStages(season.toornament_id),
-    toornament.listRounds(season.toornament_id)
+    toornament.listRounds(season.toornament_id),
+    toornament.listGroups(season.toornament_id)
   ]);
   const stage = stages.find((s) => s.id === match.stage_id);
   const round = rounds.find((r) => r.id === match.round_id);
-  const maxMaps: number = bestOf(round?.match_settings, stage?.match_settings);
+  const group = groups.find((g) => g.id === match.group_id);
+  const maxMaps: number = bestOf(match.settings, round?.match_settings, group?.match_settings, stage?.match_settings);
 
   const cvarRows: RowDataPacket[] = await db.query(
     "SELECT cvar_name, cvar_value FROM season_cvar WHERE season_id = ?",

@@ -432,10 +432,33 @@ class ServerRcon {
         return false;
       }
       let loadMatchResponse = await this.execute("get5_endmatch");
-      if (loadMatchResponse) return false;
-      return true;
+      // The plugin always prints something (MatchZy: the end of match messages), only an unknown command is a failure.
+      return !/Unknown command/i.test(loadMatchResponse);
     } catch (err) {
       console.error("RCON error on ending match: " + (err as Error).toString());
+      return false;
+    }
+  }
+
+  /**
+   * Ends the match on this server when it moves to another one, without the
+   * events this sends (map_result, series_end without a winner) ending the
+   * match in G5API: they are sent with an invalid API key first, so they are
+   * refused. The match API key itself does not change, so the backups taken
+   * on this server can be restored on the new one.
+   * @function
+   * @returns True if the match was ended, false otherwise.
+   */
+  async endMatchForServerMove(): Promise<boolean> {
+    try {
+      if (process.env.NODE_ENV === "test") {
+        return false;
+      }
+      const revoked: string = `moved-${Date.now().toString(36)}`;
+      await this.execute(`get5_remote_log_header_value "${revoked}"`);
+      return await this.endGet5Match();
+    } catch (err) {
+      console.error("RCON error on ending match for a server move: " + (err as Error).toString());
       return false;
     }
   }

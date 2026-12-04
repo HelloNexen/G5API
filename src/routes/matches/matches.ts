@@ -46,7 +46,9 @@ import {
   cancelScheduledShutdown,
   getPterodactylConfig,
   loadMatchOnPterodactylServer,
-  scheduleShutdown
+  loadMatchOrBackup,
+  scheduleShutdown,
+  storedBackupFile
 } from "../../services/pterodactyl.js";
 
 type MatchGame = "cs2" | "csgo";
@@ -179,6 +181,13 @@ function normalizeMatchGame(game: unknown): MatchGame {
  *         ignore_server:
  *           type: boolean
  *           description: Boolean value representing whether to integrate a game server.
+ *         backup_file:
+ *           type: string
+ *           description: >
+ *             PUT only, with a new server_id: one of the match's backups stored by G5API
+ *             (GET /matches/:match_id/backup/remote) to restore on the new server instead of
+ *             loading the match from the start. The match is ended on the old server, which
+ *             is released.
  *         use_dathost:
  *           type: boolean
  *           description: If true, provision a game server on DatHost on the fly (requires DatHost integration configured, no server_id).
@@ -1790,48 +1799,48 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       } else {
         if (!req.body[0].ignore_server) {
           if (diffServer) {
-            if (serverConn != null && await serverConn.endGet5Match()) {
-              sql = "UPDATE game_server SET in_use=0 WHERE id=?";
-              await db.query(sql, [matchRow[0].server_id]);
-              if (previousServer) previousServer.released = true;
-            }
-            if (await getPterodactylConfig(req.body[0].server_id)) {
-              // The match is moved to a Pterodactyl server: it is (re)started and the match loaded once it is up.
-              cancelScheduledShutdown(req.body[0].server_id);
-              if (previousServer?.released) scheduleShutdown(previousServer.serverId);
-              claimedNewServerId = null;
-              previousServer = null;
-              loadMatchOnPterodactylServer(req.body[0].server_id, matchRow[0].id, matchRow[0].api_key);
-              message =
-                "Match updated successfully! The Pterodactyl server is starting, the match will be loaded once it is up. Please move over the last backup from the old server to the new one!";
+            // Optional backup stored by G5API to restore on the new server (it brings the match config with it).
+            const backupFile: string | null = storedBackupFile(matchRow[0].id, req.body[0].backup_file);
+            if (req.body[0].backup_file && !backupFile) {
+              message = "Backup not found: the match stays on its current server.";
             } else {
-            const newServeInfo = await db.query(ourServerSql, [
-              req.body[0].server_id
-            ]);
-            const newServer = new GameServer(
-              newServeInfo[0].ip_string,
-              newServeInfo[0].port,
-              newServeInfo[0].rcon_password
-            );
-            if (
-              await newServer.prepareGet5Match(
-                config.get("server.apiURL") +
-                  "/matches/" +
-                  matchRow[0].id +
-                  "/config",
-                matchRow[0].api_key
-              )
-            ) {
-              sql = "UPDATE game_server SET in_use=1 WHERE id=?";
-              await db.query(sql, [req.body[0].server_id]);
-              if (previousServer?.released) scheduleShutdown(previousServer.serverId);
-              claimedNewServerId = null;
-              previousServer = null;
-              message =
-                "Match updated successfully! Please move over the last backup from the old server to the new one!";
-            } else {
-              message = "The match could not be loaded on the new server, it stays on its current server.";
-            }
+              const newServerPtero = await getPterodactylConfig(req.body[0].server_id);
+              let newServer: GameServer | null = null;
+              let newServerReady: boolean = true;
+              if (!newServerPtero) {
+                // Checked before anything changes on the current server.
+                const newServeInfo = await db.query(ourServerSql, [req.body[0].server_id]);
+                newServer = new GameServer(
+                  newServeInfo[0].ip_string,
+                  newServeInfo[0].port,
+                  newServeInfo[0].rcon_password
+                );
+                newServerReady = (await newServer.isServerAlive()) && (await newServer.isGet5Available());
+              }
+              if (!newServerReady) {
+                message =
+                  "The new server does not answer, or already has a match loaded: the match stays on its current server.";
+              } else {
+                // The old server ends the match without its events (series_end without a winner) ending it here,
+                // and is released whatever it answers: the match now belongs to the new server.
+                if (serverConn != null) await serverConn.endMatchForServerMove();
+                if (previousServer?.serverId != null) {
+                  await db.query("UPDATE game_server SET in_use = 0 WHERE id = ?", [previousServer.serverId]);
+                  scheduleShutdown(previousServer.serverId);
+                }
+                claimedNewServerId = null;
+                previousServer = null;
+                const what: string = backupFile ? `backup ${backupFile}` : "the match";
+                if (newServerPtero) {
+                  cancelScheduledShutdown(req.body[0].server_id);
+                  loadMatchOnPterodactylServer(req.body[0].server_id, matchRow[0].id, matchRow[0].api_key, backupFile);
+                  message = `Match moved! The Pterodactyl server is starting, ${what} will be loaded once it is up.`;
+                } else if (await loadMatchOrBackup(newServer!, matchRow[0].id, matchRow[0].api_key, backupFile)) {
+                  message = `Match moved! ${backupFile ? `Backup ${backupFile} restored` : "Match loaded"} on the new server.`;
+                } else {
+                  message = `Match moved, but the new server refused ${what}: use "Restart match" or restore a backup.`;
+                }
+              }
             }
           }
         }
