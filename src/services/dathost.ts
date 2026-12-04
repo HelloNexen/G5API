@@ -664,6 +664,8 @@ async function releaseManagedServer(
     await db.query("UPDATE game_server SET in_use = 0 WHERE id = ?", [
       serverId
     ]);
+    const { scheduleShutdown } = await import("./pterodactyl.js");
+    await scheduleShutdown(serverId);
   }
 }
 

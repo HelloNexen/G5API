@@ -12,6 +12,7 @@ const router = Router();
  * @const
  */
 import {db} from "../../services/db.js";
+import { scheduleShutdown } from "../../services/pterodactyl.js";
 
 /** Rate limit includes.
  * @const
@@ -269,6 +270,7 @@ router.post("/:match_id/finish", basicRateLimit, async (req, res, next) => {
     await db.query("UPDATE game_server SET in_use = 0 WHERE id = ?", [
       matchValues[0].server_id,
     ]);
+    await scheduleShutdown(matchValues[0].server_id);
 
     // Check if we are pugging.
     if (matchValues[0].is_pug != null && matchValues[0].is_pug == 1) {

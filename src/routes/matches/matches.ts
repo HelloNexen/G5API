@@ -41,6 +41,12 @@ import {
   refreshMatchAnnouncement
 } from "../../services/discord.js";
 import { report_tournament_maps } from "../../services/tournament.js";
+import {
+  cancelScheduledShutdown,
+  getPterodactylConfig,
+  loadMatchOnPterodactylServer,
+  scheduleShutdown
+} from "../../services/pterodactyl.js";
 
 type MatchGame = "cs2" | "csgo";
 const DEFAULT_MATCH_GAME: MatchGame = "cs2";
@@ -1456,7 +1462,13 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
         ]);
       }
     }
-    if (!req.body[0].ignore_server) {
+    let pterodactylStarting: boolean = false;
+    if (!req.body[0].ignore_server && (await getPterodactylConfig(req.body[0].server_id))) {
+      // Pterodactyl server: restart / start it, then load the match once it is up (in the background, it takes minutes).
+      cancelScheduledShutdown(req.body[0].server_id);
+      pterodactylStarting = true;
+      loadMatchOnPterodactylServer(req.body[0].server_id, insertMatch.insertId, apiKey);
+    } else if (!req.body[0].ignore_server) {
       let ourServerSql: string =
         "SELECT rcon_password, ip_string, port FROM game_server WHERE id=?";
       const serveInfo: RowDataPacket[] = await db.query(ourServerSql, [req.body[0].server_id]);
@@ -1505,8 +1517,11 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
     // Imposed maps are known right away: show them on the bracket.
     if (toornamentMatchId) report_tournament_maps(insertMatch.insertId);
     res.json({
-      message: "Match inserted successfully!",
-      id: insertMatch.insertId
+      message: pterodactylStarting
+        ? "Match inserted successfully! The Pterodactyl server is starting, the match will be loaded once it is up."
+        : "Match inserted successfully!",
+      id: insertMatch.insertId,
+      pterodactyl_starting: pterodactylStarting
     });
   } catch (err) {
     console.error(err);
@@ -1725,6 +1740,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
         if (serverConn != null && await serverConn.endGet5Match()) {
           sql = "UPDATE game_server SET in_use=0 WHERE id=?";
           await db.query(sql, [matchRow[0].server_id]);
+          scheduleShutdown(matchRow[0].server_id);
 
           sql = "UPDATE `match` SET plugin_version = ? WHERE id = ?";
           let get5Version: string = await serverConn.getGet5Version();
@@ -1745,6 +1761,16 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
               await db.query(sql, [matchRow[0].server_id]);
               if (previousServer) previousServer.released = true;
             }
+            if (await getPterodactylConfig(req.body[0].server_id)) {
+              // The match is moved to a Pterodactyl server: it is (re)started and the match loaded once it is up.
+              cancelScheduledShutdown(req.body[0].server_id);
+              if (previousServer?.released) scheduleShutdown(previousServer.serverId);
+              claimedNewServerId = null;
+              previousServer = null;
+              loadMatchOnPterodactylServer(req.body[0].server_id, matchRow[0].id, matchRow[0].api_key);
+              message =
+                "Match updated successfully! The Pterodactyl server is starting, the match will be loaded once it is up. Please move over the last backup from the old server to the new one!";
+            } else {
             const newServeInfo = await db.query(ourServerSql, [
               req.body[0].server_id
             ]);
@@ -1764,12 +1790,14 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
             ) {
               sql = "UPDATE game_server SET in_use=1 WHERE id=?";
               await db.query(sql, [req.body[0].server_id]);
+              if (previousServer?.released) scheduleShutdown(previousServer.serverId);
               claimedNewServerId = null;
               previousServer = null;
               message =
                 "Match updated successfully! Please move over the last backup from the old server to the new one!";
             } else {
               message = "The match could not be loaded on the new server, it stays on its current server.";
+            }
             }
           }
         }

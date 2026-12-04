@@ -9,6 +9,11 @@ const router = Router();
 
 import { db } from "../../services/db.js";
 import { releaseManagedServer } from "../../services/dathost.js";
+import {
+  getPterodactylConfig,
+  loadMatchOnPterodactylServer,
+  scheduleShutdown
+} from "../../services/pterodactyl.js";
 import { finishMatch } from "../../services/discord.js";
 import Utils from "../../utility/utils.js";
 
@@ -371,8 +376,18 @@ router.get(
           await db.query(vetoSql, [req.params.match_id]);
         }
         // Let the server cancel the match first, or attempt to?
+        let restartMessage: string = "Match has been restarted successfully.";
         if (matchRow[0].server_id != null) {
           let serverUpdate: GameServer = await getGameServer(req.params.match_id);
+          if (
+            (await getPterodactylConfig(matchRow[0].server_id)) &&
+            !(await serverUpdate.isServerAlive())
+          ) {
+            // Pterodactyl server down (e.g. stopped after a previous match): start it, then load the match.
+            loadMatchOnPterodactylServer(matchRow[0].server_id, req.params.match_id, matchRow[0].api_key);
+            restartMessage =
+              "Match has been restarted successfully. The Pterodactyl server is starting, the match will be loaded once it is up.";
+          } else {
           if (!await serverUpdate.endGet5Match()) {
             console.log(
               "Error attempting to stop match on game server side. Will continue."
@@ -385,6 +400,7 @@ router.get(
             "/config",
             matchRow[0].api_key
           );
+          }
           let matchSql: string = "UPDATE `match` SET ? WHERE id=?";
           await db.query(matchSql, [
             matchUpdateStmt,
@@ -392,7 +408,7 @@ router.get(
           ]);
         }
         GlobalEmitter.emit("matchUpdate");
-        res.json({ message: "Match has been restarted successfully." });
+        res.json({ message: restartMessage });
         return;
       }
     } catch (err) {
@@ -1245,6 +1261,7 @@ router.post(
             await db.query(currentMatchInfo, [req.params.match_id, newServerId]);
             currentMatchInfo = "UPDATE game_server SET in_use = 0 WHERE id = ?";
             await db.query(currentMatchInfo, [matchServerId[0].server_id]);
+            scheduleShutdown(matchServerId[0].server_id);
             res.json({ message: "Restored backup.", response: rconResponse });
           } else {
             res
