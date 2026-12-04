@@ -19,6 +19,7 @@ import GlobalEmitter from "../utility/emitter.js";
 import {
   ToornamentCredentials,
   ToornamentGame,
+  ToornamentGroup,
   ToornamentMatch,
   ToornamentOpponentUpdate,
   ToornamentParticipant,
@@ -155,6 +156,17 @@ export class Toornament {
     return this.paginate<ToornamentRound>(
       `/rounds?tournament_ids=${encodeURIComponent(tournamentId)}`,
       "rounds",
+      STRUCTURE_PAGE_SIZE
+    );
+  }
+
+  /** Lists every group of a tournament.
+   * @param {string} tournamentId - The Toornament tournament ID.
+   */
+  async listGroups(tournamentId: string): Promise<ToornamentGroup[]> {
+    return this.paginate<ToornamentGroup>(
+      `/groups?tournament_ids=${encodeURIComponent(tournamentId)}`,
+      "groups",
       STRUCTURE_PAGE_SIZE
     );
   }

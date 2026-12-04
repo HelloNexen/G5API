@@ -12,7 +12,8 @@ import { releaseManagedServer } from "../../services/dathost.js";
 import {
   getPterodactylConfig,
   loadMatchOnPterodactylServer,
-  scheduleShutdown
+  loadMatchOrBackup,
+  storedBackupFile
 } from "../../services/pterodactyl.js";
 import { finishMatch } from "../../services/discord.js";
 import Utils from "../../utility/utils.js";
@@ -22,7 +23,7 @@ import GlobalEmitter from "../../utility/emitter.js";
 
 import config from "config";
 
-import { existsSync, readdir } from "fs";
+import { readdir } from "fs";
 import { AccessMessage } from "../../types/mapstats/AccessMessage.js";
 import { RowDataPacket } from "mysql2";
 import { MapStats } from "../../types/mapstats/MapStats.js";
@@ -1163,7 +1164,9 @@ router.post(
  *
  *  /matches/:match_id/backup/remote:
  *   post:
- *     description: Runs a backup stored on the API remotely to a specified game server, provided it is available.
+ *     description: >
+ *       Restores a backup stored on the API on the match's current server. To restore it
+ *       on another server, change the match's server with PUT /matches and backup_file.
  *     produces:
  *       - application/json
  *     parameters:
@@ -1182,7 +1185,7 @@ router.post(
  *              properties:
  *                server_id:
  *                  type: integer
- *                  description: The ID of the server that you wish to restore to.
+ *                  description: Optional, must be the match's current server (409 otherwise).
  *                backup_file:
  *                  type: string
  *                  description: The name of the backup file. This can be retrieved via a GET.
@@ -1220,62 +1223,44 @@ router.post(
         res.status(errMessage.status).json({ message: errMessage.message });
         return;
       } else {
-        let newServerId: number = parseInt(req.body[0].server_id);
-        let currentMatchInfo: string = "SELECT server_id FROM `match` WHERE id = ?";
-        let newServerInfo: string =
-          "SELECT id, user_id, ip_string, port, rcon_password, public_server FROM game_server WHERE id = ?";
-        let configString: string = req.body[0].backup_file;
-        const matchServerId: RowDataPacket[] = await db.query(
-          currentMatchInfo,
+        const matchRow: RowDataPacket[] = await db.query(
+          "SELECT server_id, api_key FROM `match` WHERE id = ?",
           [req.params.match_id]
         );
-        const newServerRow: RowDataPacket[] = await db.query(newServerInfo, [
-          newServerId
-        ]);
-        // Check to see if new server row matches for access purposes.
-        if (req.user && !Utils.adminCheck(req.user)) {
-          if (newServerRow[0].user_id != req.user.id && !newServerRow[0].public_server) {
-            res.status(403).json({ message: "User is not authorized to perform action." });
-            return;
-          }
-        }
-
-        // Check to see if file exists in our public directory.
-        if (!existsSync(`public/backups/${req.params.match_id}/${configString}`)) {
-          res
-            .status(412)
-            .json({ message: "Backup name invalid." });
+        const requestedServer = req.body?.[0]?.server_id;
+        if (requestedServer != null && String(requestedServer) !== String(matchRow[0]?.server_id)) {
+          // Moving the match is done by PUT /matches with server_id and backup_file, which also releases the old server.
+          res.status(409).json({
+            message: "The match is not on this server: change its server (with this backup) instead."
+          });
           return;
         }
-        let serverUpdate: GameServer = new GameServer(
-          newServerRow[0].ip_string,
-          newServerRow[0].port,
-          newServerRow[0].rcon_password
-        );
+        const backupFile: string | null = storedBackupFile(req.params.match_id, req.body?.[0]?.backup_file);
+        if (!backupFile) {
+          res.status(412).json({ message: "Backup name invalid." });
+          return;
+        }
+        if (matchRow[0]?.server_id == null) {
+          res.status(412).json({ message: "The match has no server." });
+          return;
+        }
+        const serverUpdate: GameServer = await getGameServer(req.params.match_id);
         try {
-          if (await serverUpdate.isGet5Available()) {
-            let rconResponse: string = await serverUpdate.restoreBackupFromURL(
-              config.get("server.apiURL") + `/backups/${req.params.match_id}/${configString}`
-            );
-            currentMatchInfo = "UPDATE `match` SET server_id = ? WHERE id = ?";
-            await db.query(currentMatchInfo, [req.params.match_id, newServerId]);
-            currentMatchInfo = "UPDATE game_server SET in_use = 0 WHERE id = ?";
-            await db.query(currentMatchInfo, [matchServerId[0].server_id]);
-            scheduleShutdown(matchServerId[0].server_id);
-            res.json({ message: "Restored backup.", response: rconResponse });
-          } else {
-            res
-              .status(412)
-              .json({ message: "Match is already in progress on chosen server, or get5 is unavailable." });
+          if (!(await serverUpdate.isServerAlive())) {
+            res.status(412).json({ message: "The game server does not answer." });
             return;
+          }
+          if (await loadMatchOrBackup(serverUpdate, req.params.match_id, matchRow[0].api_key, backupFile)) {
+            res.json({ message: "Restored backup.", response: `Backup ${backupFile} restored.` });
+          } else {
+            res.status(412).json({ message: `The game server refused backup ${backupFile}.` });
           }
         } catch (err) {
           res
             .status(500)
-            .json({ message: "Error on game server.", response: err });
-        } finally {
-          return;
+            .json({ message: "Error on game server.", response: (err as Error).toString() });
         }
+        return;
       }
     } catch (err) {
       console.error(err);

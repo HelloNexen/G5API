@@ -62,9 +62,11 @@ export interface ToornamentMatch {
     scheduled_datetime?: string | null;
     played_at?: string | null;
     opponents: ToornamentOpponent[];
+    /** Format of this match when set on the match itself (overrides its round, group and stage). */
+    settings?: ToornamentMatchSettings | null;
 }
 
-/** Format of the matches of a stage or round (e.g. best of 3). */
+/** Format of the matches of a match, round, group or stage (e.g. best of 3). */
 export interface ToornamentMatchSettings {
     format?: {
         type?: string;
@@ -78,6 +80,15 @@ export interface ToornamentStage {
     number: number;
     name: string;
     type?: string;
+    match_settings?: ToornamentMatchSettings | null;
+}
+
+/** A group of a Toornament stage (e.g. "Group 1"). */
+export interface ToornamentGroup {
+    id: string;
+    stage_id: string;
+    number: number;
+    name: string;
     match_settings?: ToornamentMatchSettings | null;
 }
 

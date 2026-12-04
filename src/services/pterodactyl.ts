@@ -18,6 +18,7 @@
 
 import fetch, { Response } from "node-fetch";
 import config from "config";
+import { existsSync } from "fs";
 import { RowDataPacket } from "mysql2";
 
 import { db } from "./db.js";
@@ -195,17 +196,56 @@ async function waitForGameServer(gameServer: GameServer, timeoutMs: number): Pro
   throw new PterodactylError(504, "The game server did not answer RCON in time after starting.");
 }
 
+/** Backup file name stored by G5API for a match (public/backups/<match id>/), or null if invalid / missing. */
+export function storedBackupFile(matchId: number | string, backupFile: unknown): string | null {
+  if (typeof backupFile !== "string" || !/^[\w.-]+$/.test(backupFile) || backupFile.startsWith(".")) return null;
+  return existsSync(`public/backups/${matchId}/${backupFile}`) ? backupFile : null;
+}
+
+/**
+ * Loads a match on a game server that is up: restores one of the match's
+ * backups stored by G5API (the backup brings the match config with it), or
+ * loads the match from the start. Returns false when the server refused it.
+ */
+export async function loadMatchOrBackup(
+  gameServer: GameServer,
+  matchId: number | string,
+  matchApiKey: string,
+  backupFile?: string | null
+): Promise<boolean> {
+  const get5Version: string = await gameServer.getGet5Version();
+  await db.query("UPDATE `match` SET plugin_version = ? WHERE id = ?", [get5Version, matchId]);
+  if (backupFile) {
+    const response: string = await gameServer.restoreBackupFromURL(
+      `${config.get("server.apiURL")}/backups/${matchId}/${backupFile}`
+    );
+    if (/does not exist|invalid url|failed|unknown command/i.test(response)) {
+      console.error(`Restoring backup ${backupFile} of match ${matchId} failed: ${response}`);
+      return false;
+    }
+    return true;
+  }
+  return gameServer.prepareGet5Match(`${config.get("server.apiURL")}/matches/${matchId}/config`, matchApiKey);
+}
+
+/* Game servers being started / restarted for a match: they are never stopped meanwhile. */
+const preparing: Set<string> = new Set();
+
 /**
  * Prepares a Pterodactyl server (restart or start, wait until ready) and then
- * loads the match on it. Runs in the background after the match was created:
- * failures are logged and the match is kept, so that an admin can restart it
- * from the match page once the server is up. Never throws.
+ * loads the match on it, or restores one of its backups (server change).
+ * Runs in the background after the match was created or moved: failures are
+ * logged and the match is kept, so that an admin can restart it from the
+ * match page once the server is up. Never throws.
  */
 export async function loadMatchOnPterodactylServer(
   gameServerId: number | string,
   matchId: number | string,
-  matchApiKey: string
+  matchApiKey: string,
+  backupFile?: string | null
 ): Promise<boolean> {
+  const key: string = String(gameServerId);
+  preparing.add(key);
   try {
     const cfg = await getPterodactylConfig(gameServerId);
     if (!cfg) throw new PterodactylError(400, "The server is no longer managed by Pterodactyl.");
@@ -225,14 +265,14 @@ export async function loadMatchOnPterodactylServer(
       console.log(`[Pterodactyl] Match ${matchId} no longer uses game server ${gameServerId}, not loading it.`);
       return false;
     }
-    const get5Version: string = await gameServer.getGet5Version();
-    await db.query("UPDATE `match` SET plugin_version = ? WHERE id = ?", [get5Version, matchId]);
-    const loaded: boolean = await gameServer.prepareGet5Match(
-      `${config.get("server.apiURL")}/matches/${matchId}/config`,
-      matchApiKey
+    if (!(await loadMatchOrBackup(gameServer, matchId, matchApiKey, backupFile))) {
+      throw new PterodactylError(500, backupFile ? `The game server refused backup ${backupFile}.` : "The game server refused to load the match.");
+    }
+    console.log(
+      backupFile
+        ? `[Pterodactyl] Backup ${backupFile} of match ${matchId} restored on game server ${gameServerId}.`
+        : `[Pterodactyl] Match ${matchId} loaded on game server ${gameServerId}.`
     );
-    if (!loaded) throw new PterodactylError(500, "The game server refused to load the match.");
-    console.log(`[Pterodactyl] Match ${matchId} loaded on game server ${gameServerId}.`);
     return true;
   } catch (err) {
     console.error(
@@ -240,6 +280,8 @@ export async function loadMatchOnPterodactylServer(
         "Use \"Restart match\" once the server is up, or cancel the match."
     );
     return false;
+  } finally {
+    preparing.delete(key);
   }
 }
 
@@ -296,7 +338,7 @@ export async function scheduleShutdown(gameServerId: number | string | null | un
       pendingShutdowns.delete(key);
       try {
         const rows: RowDataPacket[] = await db.query("SELECT in_use FROM game_server WHERE id = ?", [gameServerId]);
-        if (!rows[0] || rows[0].in_use) {
+        if (!rows[0] || rows[0].in_use || preparing.has(key)) {
           console.log(`[Pterodactyl] Game server ${key} is in use again, not stopping it.`);
           return;
         }
