@@ -531,7 +531,7 @@ router.put(
  *
  *  /matches/:match_id/pause:
  *   get:
- *     description: Sends the sm_pause command to a given match.
+ *     description: Pauses a given match (technical pause with MatchZy's matchzy_pause, sm_pause on a Get5 server).
  *     produces:
  *       - application/json
  *     parameters:
@@ -593,7 +593,7 @@ router.get(
  *
  *  /matches/:match_id/unpause:
  *   get:
- *     description: Sends the sm_unpause command to a given match.
+ *     description: Unpauses a given match (matchzy_unpause with MatchZy, sm_unpause on a Get5 server).
  *     produces:
  *       - application/json
  *     parameters:

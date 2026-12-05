@@ -13,6 +13,7 @@ import Utils from "../utility/utils.js";
 import update_tournament_match, { report_tournament_maps } from "../services/tournament.js";
 import { finishMatch, matchWentLive, updateLiveMatch } from "../services/discord.js";
 import { resetPauseState } from "./matchpause.js";
+import { onMatchEnded } from "./teamspeak.js";
 
 class SeriesFlowService {
   static async OnSeriesResult(event: Get5_OnSeriesResult, res: Response) {
@@ -96,6 +97,8 @@ class SeriesFlowService {
 
       // Check if a match has a season ID and we're not cancelled.
       finishMatch(event.matchid);
+      // Everyone can talk again on the teams' TeamSpeak.
+      onMatchEnded(event.matchid).catch((error) => console.error("[TeamSpeak]", error));
       if (matchInfo[0].season_id && !cancelled) {
         await update_tournament_match(
           "series_end",

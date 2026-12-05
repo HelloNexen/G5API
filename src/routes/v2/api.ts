@@ -35,6 +35,7 @@ import { Get5_OnGoingLive } from "../../types/map_flow/Get5_OnGoingLive.js";
 import MapFlowService from "../../services/mapflowservices.js";
 import { Get5_OnMatchPausedUnpaused } from "../../types/map_flow/Get5_OnMatchPausedUnpaused.js";
 import { Get5_OnTacticalTimeouts } from "../../types/map_flow/Get5_OnTacticalTimeouts.js";
+import { Get5_OnMatchPhase } from "../../types/map_flow/Get5_OnMatchPhase.js";
 import { Get5_OnPlayerDeath } from "../../types/map_flow/Get5_OnPlayerDeath.js";
 import { Get5_OnBombEvent } from "../../types/map_flow/Get5_OnBombEvent.js";
 import { Get5_OnRoundStart } from "../../types/map_flow/Get5_OnRoundStart.js";
@@ -200,6 +201,9 @@ router.post("/", basicRateLimit, async (req, res) => {
         break;
       case "tactical_timeouts":
         MapFlowService.OnTacticalTimeouts(req.body as Get5_OnTacticalTimeouts, res);
+        break;
+      case "match_phase":
+        MapFlowService.OnMatchPhase(req.body as Get5_OnMatchPhase, res);
         break;
       default:
         res.status(202).send({message: `Event ${eventType.event} is not implemented.`});
