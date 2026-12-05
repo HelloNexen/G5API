@@ -28,6 +28,8 @@ import update_tournament_match from "./tournament.js";
 import { matchWentLive, updateLiveMatch } from "./discord.js";
 import { clearPause, recordPauseEvent, recordTacticalTimeouts } from "./matchpause.js";
 import { Get5_OnTacticalTimeouts } from "../types/map_flow/Get5_OnTacticalTimeouts.js";
+import { Get5_OnMatchPhase } from "../types/map_flow/Get5_OnMatchPhase.js";
+import { MATCH_PHASES, onMatchPhase } from "./teamspeak.js";
 
 /**
  * @class
@@ -415,6 +417,23 @@ class MapFlowService {
       console.error(error);
       return res.status(500).send({ message: (error as Error)?.message ?? String(error) });
     }
+  }
+
+  /**
+   * A match_phase event (MatchZy, not in Get5): the teams' TeamSpeak channels get the talk rights of the phase. Answered
+   * right away; TeamSpeak is updated in the background.
+   * @param {Get5_OnMatchPhase} event The match_phase event provided from the game server.
+   * @param {Response} res The express response object to send status responses to the game server.
+   */
+  static async OnMatchPhase(
+    event: Get5_OnMatchPhase,
+    res: Response
+  ) {
+    if (!(MATCH_PHASES as readonly string[]).includes(event.phase)) {
+      return res.status(400).send({ message: "Invalid phase." });
+    }
+    onMatchPhase(event.matchid, event.phase).catch((error) => console.error("[TeamSpeak]", error));
+    return res.status(200).send({ message: "Success" });
   }
 }
 

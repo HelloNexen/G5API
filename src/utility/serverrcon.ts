@@ -464,7 +464,8 @@ class ServerRcon {
   }
 
   /**
-   * Function that will call a pause to the current match. This acts as an admin pause, and will have no time limit.
+   * Function that will call a pause to the current match. With MatchZy (matchzy_pause) this is a technical pause that
+   * only the panel or an admin can lift, with no time limit; on a Get5 (SourceMod) server, an admin pause (sm_pause).
    * @function
    * @returns True if we succeed, false otherwise.
    */
@@ -473,7 +474,7 @@ class ServerRcon {
       if (process.env.NODE_ENV === "test") {
         return false;
       }
-      await this.execute("sm_pause");
+      await this.executeWithFallback("matchzy_pause", "sm_pause");
       return true;
     } catch (err) {
       console.error("RCON error on pause: " + (err as Error).toString());
@@ -482,7 +483,7 @@ class ServerRcon {
   }
 
   /**
-   * Function that will call an unpause to the current match. This acts as an admin pause, and will have no time limit.
+   * Function that will unpause the current match (matchzy_unpause with MatchZy, sm_unpause on a Get5 server).
    * @function
    * @returns True if we succeed, false otherwise.
    */
@@ -491,12 +492,23 @@ class ServerRcon {
       if (process.env.NODE_ENV === "test") {
         return false;
       }
-      await this.execute("sm_unpause");
+      await this.executeWithFallback("matchzy_unpause", "sm_unpause");
       return true;
     } catch (err) {
       console.error("RCON error on unpause server: " + (err as Error).toString());
       return false;
     }
+  }
+
+  /**
+   * Runs a MatchZy command, or the Get5 (SourceMod) one when the server does not know it.
+   */
+  private async executeWithFallback(command: string, fallbackCommand: string): Promise<string> {
+    const response = await this.execute(command);
+    if (/unknown command/i.test(response)) {
+      return await this.execute(fallbackCommand);
+    }
+    return response;
   }
 
   /**

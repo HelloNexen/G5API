@@ -1,14 +1,17 @@
 /**
  * Game servers hosted on a Pterodactyl panel.
  *
- * Each server stores its own panel URL, client API key (encrypted), server
- * identifier and shutdown delay, as servers may live on different panels.
+ * The panels (URL and client API key, encrypted) are set up by the super admins (Pterodactyl management,
+ * pterodactyl_panel). A game server managed by Pterodactyl refers to one of them, with the identifier of its server on
+ * the panel (one game server per panel server) and a shutdown delay.
  * Before a match is loaded, the server is restarted (or started when it is
  * not running) and the match is loaded once the game server answers RCON.
  * When the match ends, the server is stopped after a delay, so that GOTV can
  * finish broadcasting.
  *
  * Uses the Pterodactyl client API:
+ *   GET  {panel}/api/client                         servers of the API key's account
+ *   GET  {panel}/api/client/account                 account of the API key
  *   GET  {panel}/api/client/servers/{id}            server details
  *   GET  {panel}/api/client/servers/{id}/resources  attributes.current_state
  *   POST {panel}/api/client/servers/{id}/power      { signal: start|stop|restart|kill }
@@ -82,15 +85,16 @@ export function normalizeServerIdentifier(raw: string): string {
 export async function getPterodactylConfig(gameServerId: number | string | null | undefined): Promise<PterodactylConfig | null> {
   if (gameServerId == null) return null;
   const rows: RowDataPacket[] = await db.query(
-    "SELECT pterodactyl_panel_url, pterodactyl_server_id, pterodactyl_api_key, pterodactyl_shutdown_delay FROM game_server WHERE id = ?",
+    "SELECT p.url, p.api_key, gs.pterodactyl_server_id, gs.pterodactyl_shutdown_delay FROM game_server gs " +
+      "JOIN pterodactyl_panel p ON p.id = gs.pterodactyl_panel_id WHERE gs.id = ?",
     [gameServerId]
   );
   const row = rows[0];
-  if (!row?.pterodactyl_panel_url || !row?.pterodactyl_server_id || !row?.pterodactyl_api_key) return null;
-  const apiKey: string | null | undefined = Utils.decrypt(row.pterodactyl_api_key);
+  if (!row?.url || !row?.pterodactyl_server_id || !row?.api_key) return null;
+  const apiKey: string | null | undefined = Utils.decrypt(row.api_key);
   if (!apiKey) return null;
   return {
-    panelUrl: row.pterodactyl_panel_url,
+    panelUrl: row.url,
     serverId: row.pterodactyl_server_id,
     apiKey,
     shutdownDelaySeconds:
@@ -104,11 +108,20 @@ async function callPanel(
   path: string,
   body?: object
 ): Promise<any> {
+  return requestPanel(cfg, method, `/api/client/servers/${encodeURIComponent(cfg.serverId)}${path}`, body);
+}
+
+async function requestPanel(
+  cfg: Pick<PterodactylConfig, "panelUrl" | "apiKey">,
+  method: "GET" | "POST",
+  path: string,
+  body?: object
+): Promise<any> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetch(`${cfg.panelUrl}/api/client/servers/${encodeURIComponent(cfg.serverId)}${path}`, {
+    response = await fetch(`${cfg.panelUrl}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${cfg.apiKey}`,
@@ -353,5 +366,258 @@ export async function scheduleShutdown(gameServerId: number | string | null | un
     pendingShutdowns.set(key, timer);
   } catch (err) {
     console.error(`[Pterodactyl] Failed to schedule the shutdown of game server ${gameServerId}: ${err}`);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pterodactyl panels (Pterodactyl management, super admins)
+
+export interface PterodactylPanel {
+  id: number;
+  name: string;
+  url: string;
+  /** Decrypted; never sent to the web client. */
+  apiKey: string;
+  last_error: string | null;
+  checked_at: string | null;
+}
+
+/** A server of a panel, to choose the one of a game server. */
+export interface PanelServer {
+  identifier: string;
+  name: string;
+  description: string;
+  node: string;
+  /** Default allocation: address and port of the game server. */
+  ip: string | null;
+  port: number | null;
+  egg: string | null;
+  /** A Counter-Strike 2 server (from its egg or image). */
+  cs2: boolean;
+}
+
+function toPanel(row: RowDataPacket): PterodactylPanel {
+  return {
+    id: row.id,
+    name: row.name,
+    url: row.url,
+    apiKey: row.api_key ? Utils.decrypt(row.api_key) ?? "" : "",
+    last_error: row.last_error ?? null,
+    checked_at: row.checked_at ? new Date(row.checked_at).toISOString() : null
+  };
+}
+
+/** A panel as shown to the web client: without its API key. */
+export function publicPanel(panel: PterodactylPanel) {
+  const { apiKey, ...rest } = panel;
+  return { ...rest, api_key_set: apiKey.length > 0 };
+}
+
+export async function getPanel(id: number | string | null | undefined): Promise<PterodactylPanel | null> {
+  if (id == null || id === "") return null;
+  const rows: RowDataPacket[] = await db.query("SELECT * FROM pterodactyl_panel WHERE id = ?", [id]);
+  return rows.length ? toPanel(rows[0]) : null;
+}
+
+async function requirePanel(id: number | string | null | undefined): Promise<PterodactylPanel> {
+  const panel = await getPanel(id);
+  if (!panel) throw new PterodactylError(404, "Unknown Pterodactyl panel: choose one set up in Pterodactyl management.");
+  return panel;
+}
+
+/** The panels with the game servers managed on each (Pterodactyl management). */
+export async function listPanels() {
+  const panels: RowDataPacket[] = await db.query("SELECT * FROM pterodactyl_panel ORDER BY name");
+  const servers: RowDataPacket[] = await db.query(
+    "SELECT id, display_name, pterodactyl_panel_id, pterodactyl_server_id FROM game_server WHERE pterodactyl_panel_id IS NOT NULL ORDER BY display_name"
+  );
+  return panels.map((row) => ({
+    ...publicPanel(toPanel(row)),
+    servers: servers
+      .filter((s) => s.pterodactyl_panel_id === row.id)
+      .map((s) => ({ id: s.id, display_name: s.display_name, pterodactyl_server_id: s.pterodactyl_server_id }))
+  }));
+}
+
+/** The panels a game server can be managed on: id and name only. */
+export async function listPanelOptions(): Promise<Array<{ id: number; name: string }>> {
+  return (await db.query("SELECT id, name FROM pterodactyl_panel ORDER BY name")).map((r: RowDataPacket) => ({
+    id: r.id,
+    name: r.name
+  }));
+}
+
+/** Checks a panel URL and API key: the account of the key and the number of servers it can manage. */
+export async function testPanel(
+  panel: Pick<PterodactylConfig, "panelUrl" | "apiKey">
+): Promise<{ account: string; admin: boolean; servers: number }> {
+  const account = await requestPanel(panel, "GET", "/api/client/account");
+  const admin = Boolean(account?.attributes?.admin);
+  const servers = await requestPanel(panel, "GET", `/api/client?per_page=1${admin ? ADMIN_ALL : ""}`);
+  return {
+    account: account?.attributes?.username ?? account?.attributes?.email ?? "",
+    admin,
+    servers: Number(servers?.meta?.pagination?.total ?? servers?.data?.length ?? 0)
+  };
+}
+
+/** By default the client API only lists the servers the account owns or is a subuser of: an admin sees them all with this. */
+const ADMIN_ALL = "&type=admin-all";
+
+export interface PanelInput {
+  name?: string;
+  url?: string;
+  /** Left out or empty: the saved key is kept. */
+  api_key?: string;
+}
+
+/** Panel settings from a form, completed with the saved panel (its key is kept when none is given). */
+export function panelSettings(input: PanelInput, existing: PterodactylPanel | null): { name: string; panelUrl: string; apiKey: string } {
+  const panelUrl = normalizePanelUrl(input.url ?? existing?.url ?? "");
+  const apiKey = String(input.api_key ?? "").trim() || existing?.apiKey || "";
+  if (!apiKey) throw new PterodactylError(400, "The Pterodactyl client API key is required.");
+  const name = String(input.name ?? existing?.name ?? "").trim() || new URL(panelUrl).host;
+  return { name, panelUrl, apiKey };
+}
+
+/** Saves a panel (Pterodactyl management), once its URL and API key are checked. */
+export async function savePanel(input: PanelInput, id?: number | string): Promise<{ panel: PterodactylPanel; test: { account: string; servers: number } }> {
+  const existing = id != null ? await requirePanel(id) : null;
+  // The saved key is only sent to the saved panel: a new URL needs its key.
+  const urlChanged = existing != null && input.url != null && normalizePanelUrl(input.url) !== existing.url;
+  const settings = panelSettings(input, existing && urlChanged ? { ...existing, apiKey: "" } : existing);
+  const test = await testPanel(settings);
+  const values: Record<string, any> = {
+    name: settings.name,
+    url: settings.panelUrl,
+    api_key: Utils.encrypt(settings.apiKey),
+    last_error: null,
+    checked_at: new Date()
+  };
+  let panelId = existing?.id;
+  if (existing) {
+    await db.query("UPDATE pterodactyl_panel SET ? WHERE id = ?", [values, existing.id]);
+  } else {
+    const result: any = await db.query("INSERT INTO pterodactyl_panel SET ?", [values]);
+    panelId = result.insertId;
+  }
+  return { panel: (await getPanel(panelId))!, test };
+}
+
+/** Removes a panel: its game servers are no longer managed by Pterodactyl. */
+export async function deletePanel(id: number | string): Promise<void> {
+  const panel = await requirePanel(id);
+  const servers: RowDataPacket[] = await db.query("SELECT id FROM game_server WHERE pterodactyl_panel_id = ?", [panel.id]);
+  for (const server of servers) cancelScheduledShutdown(server.id);
+  await db.query(
+    "UPDATE game_server SET pterodactyl_panel_id = NULL, pterodactyl_server_id = NULL, pterodactyl_shutdown_delay = NULL WHERE pterodactyl_panel_id = ?",
+    [panel.id]
+  );
+  await db.query("DELETE FROM pterodactyl_panel WHERE id = ?", [panel.id]);
+}
+
+const CS2_PATTERN = /counter[\s-]*strike\s*2|\bcs2\b|cs2/i;
+
+/** The servers of a panel the API key can manage (all of them for an admin account), with their address, CS2 servers first. */
+export async function listPanelServers(panelId: number | string): Promise<PanelServer[]> {
+  const panel = await requirePanel(panelId);
+  const access = { panelUrl: panel.url, apiKey: panel.apiKey };
+  const account = await requestPanel(access, "GET", "/api/client/account");
+  const scope = account?.attributes?.admin ? ADMIN_ALL : "";
+  const servers: PanelServer[] = [];
+  for (let page = 1; page <= 20; page++) {
+    const result = await requestPanel(access, "GET", `/api/client?per_page=100&page=${page}&include=egg,allocations${scope}`);
+    for (const item of result?.data ?? []) {
+      const a = item.attributes ?? {};
+      const allocations: any[] = a.relationships?.allocations?.data ?? [];
+      const allocation = (allocations.find((x) => x.attributes?.is_default) ?? allocations[0])?.attributes;
+      const egg: string | null = a.relationships?.egg?.attributes?.name ?? null;
+      // An allocation on all the addresses (0.0.0.0) is reached through the host of the panel.
+      const ip: string | null = allocation
+        ? allocation.ip_alias || (allocation.ip === "0.0.0.0" ? new URL(panel.url).hostname : allocation.ip)
+        : null;
+      servers.push({
+        identifier: a.identifier,
+        name: a.name ?? a.identifier,
+        description: a.description ?? "",
+        node: a.node ?? "",
+        ip,
+        port: allocation?.port ?? null,
+        egg,
+        cs2: CS2_PATTERN.test(`${egg ?? ""} ${a.docker_image ?? ""} ${a.name ?? ""}`)
+      });
+    }
+    const pagination = result?.meta?.pagination;
+    if (!pagination || page >= Number(pagination.total_pages ?? 1)) break;
+  }
+  return servers.sort((x, y) => Number(y.cs2) - Number(x.cs2) || x.name.localeCompare(y.name));
+}
+
+/** The game server (other than this one) managed on this panel server, if any. */
+export async function findPanelServerOwner(
+  panelId: number,
+  serverIdentifier: string,
+  exceptGameServerId?: number | string | null
+): Promise<{ id: number; display_name: string } | null> {
+  const rows: RowDataPacket[] = await db.query(
+    "SELECT id, display_name FROM game_server WHERE pterodactyl_panel_id = ? AND pterodactyl_server_id = ? AND id <> ?",
+    [panelId, serverIdentifier, exceptGameServerId ?? -1]
+  );
+  return rows.length ? { id: rows[0].id, display_name: rows[0].display_name } : null;
+}
+
+/** The game server is no longer managed by Pterodactyl. */
+export async function releasePterodactylServer(gameServerId: number | string): Promise<void> {
+  cancelScheduledShutdown(gameServerId);
+  await db.query(
+    "UPDATE game_server SET pterodactyl_panel_id = NULL, pterodactyl_server_id = NULL, pterodactyl_shutdown_delay = NULL WHERE id = ?",
+    [gameServerId]
+  );
+}
+
+/**
+ * Moves the panel URL and API key stored on each game server (before Pterodactyl management) to panels: one panel per
+ * URL and API key, then clears them. Runs when G5API starts; does nothing once done. Never throws.
+ */
+export async function migrateLegacyPterodactylSettings(): Promise<void> {
+  try {
+    const legacy: RowDataPacket[] = await db.query(
+      "SELECT id, pterodactyl_panel_url, pterodactyl_api_key FROM game_server " +
+        "WHERE pterodactyl_panel_url IS NOT NULL AND pterodactyl_api_key IS NOT NULL AND pterodactyl_panel_id IS NULL"
+    );
+    if (!legacy.length) return;
+    const panels: PterodactylPanel[] = (await db.query("SELECT * FROM pterodactyl_panel")).map(toPanel);
+    for (const row of legacy) {
+      const apiKey = Utils.decrypt(row.pterodactyl_api_key);
+      let url: string;
+      try {
+        url = normalizePanelUrl(row.pterodactyl_panel_url);
+      } catch {
+        console.error(`[Pterodactyl] Game server ${row.id}: invalid panel URL ${row.pterodactyl_panel_url}, not migrated.`);
+        continue;
+      }
+      if (!apiKey) continue;
+      let panel = panels.find((p) => p.url === url && p.apiKey === apiKey);
+      if (!panel) {
+        const host = new URL(url).host;
+        const taken = panels.filter((p) => p.name === host || p.name.startsWith(`${host} (`)).length;
+        const name = taken ? `${host} (${taken + 1})` : host;
+        const result: any = await db.query("INSERT INTO pterodactyl_panel SET ?", [{ name, url, api_key: Utils.encrypt(apiKey) }]);
+        panel = { id: result.insertId, name, url, apiKey, last_error: null, checked_at: null };
+        panels.push(panel);
+        console.log(`[Pterodactyl] Panel "${name}" created from the settings of the game servers.`);
+      }
+      try {
+        await db.query(
+          "UPDATE game_server SET pterodactyl_panel_id = ?, pterodactyl_panel_url = NULL, pterodactyl_api_key = NULL WHERE id = ?",
+          [panel.id, row.id]
+        );
+        console.log(`[Pterodactyl] Game server ${row.id} now uses the panel "${panel.name}".`);
+      } catch (error) {
+        console.error(`[Pterodactyl] Game server ${row.id} not migrated: ${(error as Error).message}`);
+      }
+    }
+  } catch (error) {
+    console.error(`[Pterodactyl] Migration of the panel settings failed: ${(error as Error).message}`);
   }
 }

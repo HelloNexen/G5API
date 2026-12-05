@@ -42,6 +42,7 @@ import {
 } from "../../services/discord.js";
 import { report_tournament_maps } from "../../services/tournament.js";
 import { getPauseState, getPauseStates } from "../../services/matchpause.js";
+import { onMatchEnded } from "../../services/teamspeak.js";
 import {
   cancelScheduledShutdown,
   getPterodactylConfig,
@@ -1855,8 +1856,11 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
           await db.query(sql, [req.body[0].match_id, key, newCvars[key]]);
         }
       }
-      if (req.body[0].cancelled == 1 || req.body[0].forfeit == 1 || req.body[0].end_time)
+      if (req.body[0].cancelled == 1 || req.body[0].forfeit == 1 || req.body[0].end_time) {
         finishMatch(req.body[0].match_id);
+        // Everyone can talk again on the teams' TeamSpeak.
+        onMatchEnded(req.body[0].match_id).catch((error) => console.error("[TeamSpeak]", error));
+      }
       else if (diffServer) refreshMatchAnnouncement(+req.body[0].match_id);
       res.json({ message: message });
       return;

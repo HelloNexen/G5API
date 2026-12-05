@@ -28,6 +28,10 @@ import queuerouter from "./src/routes/queue.js";
 import seasonsRouter from "./src/routes/seasons.js";
 import serversRouter from "./src/routes/servers.js";
 import teamsRouter from "./src/routes/teams.js";
+import teamSpeakRouter from "./src/routes/teamspeak.js";
+import teamSpeakServersRouter from "./src/routes/teamspeakservers.js";
+import pterodactylPanelsRouter from "./src/routes/pterodactylpanels.js";
+import { migrateLegacyPterodactylSettings } from "./src/services/pterodactyl.js";
 import usersRouter from "./src/routes/users.js";
 import vetoesRouter from "./src/routes/vetoes.js";
 import vetosidesRouter from "./src/routes/vetosides.js";
@@ -137,7 +141,7 @@ app.use("/api-docs", serve as any, setup(swaggerSpec) as any);
 // Begin Routes
 app.use("/", indexRouter);
 app.use("/users", usersRouter);
-app.use("/teams", teamsRouter);
+app.use("/teams", teamsRouter, teamSpeakRouter);
 app.use("/servers", serversRouter);
 app.use("/vetoes", vetoesRouter);
 app.use("/vetosides", vetosidesRouter);
@@ -151,10 +155,15 @@ app.use("/match", legacyAPICalls);
 app.use("/leaderboard", leaderboardRouter);
 app.use("/maps", mapListRouter);
 app.use("/dathost-config", dathostConfigRouter);
+app.use("/teamspeak-servers", teamSpeakServersRouter);
+app.use("/pterodactyl-panels", pterodactylPanelsRouter);
 app.use("/v2", v2Router);
 app.use("/v2/demo", v2DemoRouter);
 app.use("/v2/backup", v2BackupRouter);
 // END ROUTES
+
+// Panel URL and API key stored on each game server before Pterodactyl management: moved to panels once.
+migrateLegacyPterodactylSettings();
 
 // Steam API Calls.
 app.get(
