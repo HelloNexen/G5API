@@ -43,6 +43,7 @@ import {
 import { report_tournament_maps } from "../../services/tournament.js";
 import { getPauseState, getPauseStates } from "../../services/matchpause.js";
 import { onMatchEnded } from "../../services/teamspeak.js";
+import { MatchAdminError, deleteFinishedMatch, unlinkToornamentMatch } from "../../services/matchadmin.js";
 import {
   cancelScheduledShutdown,
   getPterodactylConfig,
@@ -638,7 +639,7 @@ router.get("/:match_id", async (req, res, next) => {
         "team1_score, team2_score, team1_series_score, team2_series_score, " +
         "team1_string, team2_string, cancelled, forfeit, start_time, end_time, " +
         "max_maps, title, skip_veto, private_match, enforce_teams, min_player_ready, " +
-        "season_id, is_pug, map_sides, game FROM `match` where id = ?";
+        "season_id, is_pug, map_sides, game, toornament_match_id FROM `match` where id = ?";
     }
     let matchID: string = req.params.match_id;
     const matches: RowDataPacket[] = await db.query(sql, [matchID]);
@@ -704,7 +705,7 @@ router.get("/:match_id/stream", async (req, res, next) => {
         "team1_score, team2_score, team1_series_score, team2_series_score, " +
         "team1_string, team2_string, cancelled, forfeit, start_time, end_time, " +
         "max_maps, title, skip_veto, private_match, enforce_teams, min_player_ready, " +
-        "season_id, is_pug, map_sides, game FROM `match` where id = ?";
+        "season_id, is_pug, map_sides, game, toornament_match_id FROM `match` where id = ?";
     }
 
     let matchID: string = req.params.match_id;
@@ -1979,6 +1980,88 @@ router.delete("/", Utils.ensureAuthenticated, async (req, res, next) => {
       console.error(err);
       res.status(500).json({ message: (err as Error).toString() });
       return;
+    }
+  }
+});
+
+/**
+ * @swagger
+ *
+ * /matches/:match_id:
+ *   delete:
+ *     description: >
+ *       Deletes a finished, cancelled or forfeited match with everything linked to it: map and player stats, vetoes,
+ *       pauses, cvars, spectators, audit, demos, backups stored on the API and Discord messages. Super admins.
+ *     tags:
+ *       - matches
+ *     responses:
+ *       200:
+ *         description: "{ message, match_id, rows: { table: count }, demos: [file], backups }"
+ *       403:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ *       409:
+ *         description: The match is not finished.
+ */
+router.delete("/:match_id", Utils.ensureAuthenticated, async (req, res) => {
+  if (!Utils.superAdminCheck(req.user!)) {
+    res.status(403).json({ message: "Only super admins can delete a match." });
+    return;
+  }
+  const matchId = Number(req.params.match_id);
+  if (!Number.isInteger(matchId) || matchId <= 0) {
+    res.status(400).json({ message: "Invalid match id." });
+    return;
+  }
+  try {
+    res.json({ message: "Match deleted.", ...(await deleteFinishedMatch(matchId)) });
+  } catch (err) {
+    if (err instanceof MatchAdminError) res.status(err.status).json({ message: err.message });
+    else {
+      console.error(err);
+      res.status(500).json({ message: (err as Error).toString() });
+    }
+  }
+});
+
+/**
+ * @swagger
+ *
+ * /matches/:match_id/toornament/unlink:
+ *   post:
+ *     description: >
+ *       Unlinks the match from its Toornament match: its results are no longer reported to Toornament and the
+ *       Toornament match (after a reset on Toornament, for example) can be imported again from the season. Admins.
+ *     tags:
+ *       - matches
+ *     responses:
+ *       200:
+ *         description: "{ message, toornament_match_id }"
+ *       403:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ *       409:
+ *         description: The match is not linked to Toornament.
+ */
+router.post("/:match_id/toornament/unlink", Utils.ensureAuthenticated, async (req, res) => {
+  if (!Utils.adminCheck(req.user!)) {
+    res.status(403).json({ message: "Only admins can unlink a match from Toornament." });
+    return;
+  }
+  const matchId = Number(req.params.match_id);
+  if (!Number.isInteger(matchId) || matchId <= 0) {
+    res.status(400).json({ message: "Invalid match id." });
+    return;
+  }
+  try {
+    res.json({ message: "Match unlinked from Toornament.", ...(await unlinkToornamentMatch(matchId)) });
+  } catch (err) {
+    if (err instanceof MatchAdminError) res.status(err.status).json({ message: err.message });
+    else {
+      console.error(err);
+      res.status(500).json({ message: (err as Error).toString() });
     }
   }
 });
