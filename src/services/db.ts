@@ -38,6 +38,22 @@ class Database {
     return objValues;
   }
 
+  /** Runs the queries in one transaction: rolled back when fn throws. */
+  async transaction<T>(fn: (query: (sql: string, args?: object) => Promise<RowDataPacket[]>) => Promise<T>): Promise<T> {
+    const conn = await connPool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const result = await fn(async (sql, args) => (await conn.query<RowDataPacket[]>(sql, args as QueryValues))[0]);
+      await conn.commit();
+      return result;
+    } catch (error) {
+      await conn.rollback().catch(() => undefined);
+      throw error;
+    } finally {
+      conn.release();
+    }
+  }
+
   async hasSuperAdmin(): Promise<boolean> {
     const rows = await this.query("SELECT 1 FROM user WHERE super_admin = 1 LIMIT 1");
     return rows.length > 0;
