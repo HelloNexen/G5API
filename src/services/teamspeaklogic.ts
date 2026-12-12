@@ -5,7 +5,11 @@
  */
 import { TsRecord } from "./teamspeakquery.js";
 
-export type CommsState = "open" | "live" | "coach_only" | "all_muted";
+/**
+ * open: no match, nobody's talk power is set. live: the players talk, the coach is muted. with_coach: the players and the
+ * coach talk. all_muted: nobody talks (Stream always talks).
+ */
+export type CommsState = "open" | "live" | "with_coach" | "all_muted";
 /** "stream": a caster / streamer, who can always talk and is never muted. */
 export type TeamSpeakRole = "player" | "coach" | "stream";
 export const TEAMSPEAK_ROLES: readonly TeamSpeakRole[] = ["player", "coach", "stream"];
@@ -54,7 +58,7 @@ export function phaseToCommsState(phase: MatchPhaseName): CommsState {
     case "tactical_timeout":
     case "halftime":
     case "overtime_break":
-      return "coach_only";
+      return "with_coach";
     default:
       return "open";
   }
@@ -67,8 +71,8 @@ export function canTalk(state: CommsState, role: TeamSpeakRole): boolean {
       return true;
     case "live":
       return role === "player";
-    case "coach_only":
-      return role === "coach";
+    case "with_coach":
+      return role === "player" || role === "coach";
     default:
       return false;
   }
