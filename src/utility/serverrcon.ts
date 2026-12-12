@@ -10,6 +10,45 @@ const RCON_TIMEOUT_MS = config.has("server.serverPingTimeoutMs")
   : 5000;
 
 /**
+ * A round backup, on the game server or stored on the API, described the same way. round is the number of rounds played
+ * when it was saved: it restores the start of round round + 1. map_number starts at 0.
+ */
+export interface BackupInfo {
+  file: string;
+  label: string;
+  map_number: number | null;
+  round: number | null;
+  map_name: string | null;
+  team1_score: number | null;
+  team2_score: number | null;
+  saved_at: string | null;
+}
+
+/**
+ * The map and round of a backup from its file name: MatchZy's `matchzy_<match>_<map>_round<NN>.json` on the game server,
+ * or `get5_backup_match<match>_map<map>_round<round>.cfg` on the API. The other details are given.
+ */
+export function describeBackup(file: string, details: Partial<Omit<BackupInfo, "file">> = {}): BackupInfo {
+  const numbers = /_(?:map)?(\d+)_round(\d+)\.(?:json|cfg)$/i.exec(file);
+  return {
+    file,
+    label: details.label ?? file,
+    map_number: numbers ? Number(numbers[1]) : null,
+    round: numbers ? Number(numbers[2]) : null,
+    map_name: details.map_name ?? null,
+    team1_score: details.team1_score ?? null,
+    team2_score: details.team2_score ?? null,
+    saved_at: details.saved_at ?? null
+  };
+}
+
+/** Newest first: last map, then last round. */
+export function sortBackups(backups: BackupInfo[]): BackupInfo[] {
+  return backups.sort(
+    (a, b) => (b.map_number ?? -1) - (a.map_number ?? -1) || (b.round ?? -1) - (a.round ?? -1) || b.file.localeCompare(a.file)
+  );
+}
+/**
  * Creates a new server object to run various tasks.
  * @class
  */
@@ -619,12 +658,25 @@ class ServerRcon {
    * Parses the output of `get5_listbackups` into file names and their details.
    * @param {string} raw - The RCON response.
    */
-  static parseBackupList(raw: string): { file: string; label: string }[] {
-    return String(raw ?? "")
+  static parseBackupList(raw: string): BackupInfo[] {
+    return sortBackups(String(raw ?? "")
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .map((line) => ({ file: ServerRcon.parseBackupName(line), label: line }))
-      .filter((entry): entry is { file: string; label: string } => entry.file !== null);
+      .map((line) => ({ file: ServerRcon.parseBackupName(line), line }))
+      .filter((entry): entry is { file: string; line: string } => entry.file !== null)
+      .map(({ file, line }) => {
+        // file date time team1 team2 map score1 score2: the team names may hold spaces, so read from the end.
+        const tokens = line.split(/\s+/);
+        const scores = tokens.length >= 7 ? tokens.slice(-2).map(Number) : [];
+        const hasDetails = scores.length === 2 && scores.every(Number.isInteger);
+        return describeBackup(file, {
+          label: line,
+          map_name: hasDetails ? tokens[tokens.length - 3] : null,
+          team1_score: hasDetails ? scores[0] : null,
+          team2_score: hasDetails ? scores[1] : null,
+          saved_at: /^\d{4}-\d{2}-\d{2}$/.test(tokens[1] ?? "") ? `${tokens[1]} ${tokens[2] ?? ""}`.trim() : null
+        });
+      }));
   }
 
   /**

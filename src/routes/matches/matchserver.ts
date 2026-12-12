@@ -18,12 +18,12 @@ import {
 import { finishMatch } from "../../services/discord.js";
 import Utils from "../../utility/utils.js";
 
-import GameServer from "../../utility/serverrcon.js";
+import GameServer, { BackupInfo, describeBackup, sortBackups } from "../../utility/serverrcon.js";
 import GlobalEmitter from "../../utility/emitter.js";
 
 import config from "config";
 
-import { readdir } from "fs";
+import { readdir, readFile } from "fs/promises";
 import { AccessMessage } from "../../types/mapstats/AccessMessage.js";
 import { RowDataPacket } from "mysql2";
 import { MapStats } from "../../types/mapstats/MapStats.js";
@@ -1313,21 +1313,33 @@ router.get(
         res.status(errMessage.status).json({ message: errMessage.message });
         return;
       } else {
-        let fileArray: Array<string> = [];
-        readdir(`public/backups/${req.params.match_id}`, function (err, files) {
-          //handling error
-          if (err) {
-            console.error(err);
-            return res.status(404).json({ message: "No backups found.", response: [] });;
-          }
-          //listing all files using forEach
-          files.forEach(function (file) {
-            console.log(file);
-            // Do whatever you want to do with the file
-            fileArray.push(file)
-          });
-          res.json({ message: "Backups retrieved.", response: fileArray });
-        });
+        const dir = `public/backups/${req.params.match_id}`;
+        let files: string[];
+        try {
+          files = (await readdir(dir)).filter((file) => GameServer.parseBackupName(file) === file);
+        } catch {
+          res.status(404).json({ message: "No backups found.", response: [], backups: [] });
+          return;
+        }
+        // The stored files are MatchZy's JSON backups: their map, score and time are read from them.
+        const backups: BackupInfo[] = await Promise.all(
+          files.map(async (file) => {
+            try {
+              const data = JSON.parse(await readFile(`${dir}/${file}`, "utf8"));
+              const score = (value: unknown) => (value == null || value === "" || isNaN(Number(value)) ? null : Number(value));
+              return describeBackup(file, {
+                map_name: data.map_name || null,
+                team1_score: score(data.team1_score),
+                team2_score: score(data.team2_score),
+                saved_at: data.timestamp || null
+              });
+            } catch {
+              return describeBackup(file);
+            }
+          })
+        );
+        sortBackups(backups);
+        res.json({ message: "Backups retrieved.", response: backups.map((b) => b.file), backups });
         return;
       }
     } catch (err) {

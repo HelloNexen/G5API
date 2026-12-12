@@ -3,7 +3,7 @@
  * (match_phase events sent by MatchZy).
  *
  *  - Rounds being played ("live"): the players talk, the coach is muted.
- *  - Tactical timeout, halftime, between overtimes ("coach_only"): the players are muted, the coach talks.
+ *  - Tactical timeout, halftime, between overtimes ("with_coach"): the players and the coach talk.
  *  - Technical pause, also a pause from the panel ("all_muted"): nobody talks.
  *  - No live map (warmup, knife round, veto, between maps, end or cancel of the match, or no news from the game server for
  *    3 minutes) ("open"): everyone talks. This is the default: both channel groups have the talk power to speak and the
@@ -516,7 +516,8 @@ function toConfig(row: RowDataPacket): TeamSpeakConfig {
     player_group_id: row.player_group_id ?? null,
     coach_group_id: row.coach_group_id ?? null,
     stream_group_id: row.stream_group_id ?? null,
-    comms_state: row.comms_state ?? null,
+    // "coach_only" was the name of "with_coach" before the players could talk in it too.
+    comms_state: row.comms_state === "coach_only" ? "with_coach" : row.comms_state ?? null,
     last_error: row.last_error ?? null,
     initialized_at: row.initialized_at ? new Date(row.initialized_at).toISOString() : null
   };

@@ -39,18 +39,18 @@ describe("TeamSpeak rules", () => {
   it("maps the match phases", () => {
     expect(phaseToCommsState("live")).toBe("live");
     expect(phaseToCommsState("technical_pause")).toBe("all_muted");
-    expect(phaseToCommsState("tactical_timeout")).toBe("coach_only");
-    expect(phaseToCommsState("halftime")).toBe("coach_only");
-    expect(phaseToCommsState("overtime_break")).toBe("coach_only");
+    expect(phaseToCommsState("tactical_timeout")).toBe("with_coach");
+    expect(phaseToCommsState("halftime")).toBe("with_coach");
+    expect(phaseToCommsState("overtime_break")).toBe("with_coach");
     expect(phaseToCommsState("none")).toBe("open");
   });
 
   it("gives the talk rights of each state", () => {
     expect([canTalk("live", "player"), canTalk("live", "coach")]).toEqual([true, false]);
-    expect([canTalk("coach_only", "player"), canTalk("coach_only", "coach")]).toEqual([false, true]);
+    expect([canTalk("with_coach", "player"), canTalk("with_coach", "coach")]).toEqual([true, true]);
     expect([canTalk("all_muted", "player"), canTalk("all_muted", "coach")]).toEqual([false, false]);
     expect([canTalk("open", "player"), canTalk("open", "coach")]).toEqual([true, true]);
-    for (const state of ["open", "live", "coach_only", "all_muted"]) expect(canTalk(state, "stream")).toBe(true);
+    for (const state of ["open", "live", "with_coach", "all_muted"]) expect(canTalk(state, "stream")).toBe(true);
   });
 });
 
